@@ -90,17 +90,25 @@ function hullNormals(g: T.BufferGeometry) {
   g.setAttribute('hullNormal', new T.BufferAttribute(out, 3));
 }
 
-const LINE_VERT = `attribute vec3 hullNormal; uniform float width; uniform vec2 res;
+const LINE_VERT = `#include <common>
+  #include <skinning_pars_vertex>
+  attribute vec3 hullNormal; uniform float width; uniform vec2 res;
   void main(){
-    vec4 c = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    vec3 n = normalize(normalMatrix * hullNormal);
+    vec3 objectNormal = hullNormal;
+    #include <skinbase_vertex>
+    #include <skinnormal_vertex>
+    vec3 transformed = position;
+    #include <skinning_vertex>
+    vec4 c = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
+    vec3 n = normalize(normalMatrix * objectNormal);
     vec2 d = (projectionMatrix * vec4(n, 0.0)).xy;
     float L = length(d);
     if (L > 1e-5) c.xy += d / L * max(1.0, width * (res.y / 1080.0)) * 2.0 / res * c.w;
     gl_Position = c;
   }`;
 /** Contorno de caricatura de una malla (hijo que comparte su geometría). */
-export function lineMesh(g: T.BufferGeometry): T.Mesh {
+/** `skinned`: la malla se deforma con huesos (el contorno también). */
+export function lineMesh(g: T.BufferGeometry, skinned = false): T.Mesh {
   hullNormals(g);
   const mat = new T.ShaderMaterial({
     uniforms: { color: { value: new T.Color('#111111') }, width: { value: 2 }, res: { value: new T.Vector2(1920, 1080) } },
@@ -108,7 +116,8 @@ export function lineMesh(g: T.BufferGeometry): T.Mesh {
     fragmentShader: 'uniform vec3 color; void main(){ gl_FragColor = vec4(color, 1.0); }',
     side: T.BackSide,
   });
-  const m = new T.Mesh(g, mat);
+  const m = skinned ? new T.SkinnedMesh(g, mat) : new T.Mesh(g, mat);
+  if (skinned) m.frustumCulled = false;
   m.userData.noOcclude = true; m.userData.helper = true;
   m.castShadow = false; m.receiveShadow = false;
   m.raycast = () => undefined;

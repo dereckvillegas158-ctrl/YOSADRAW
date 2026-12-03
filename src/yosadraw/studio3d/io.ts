@@ -10,7 +10,9 @@ import { valueAt } from '../motion/keys';
 import { encodeGif, encodeMp4, mp4Codec } from '../anim/webexport';
 import { IS_ARTIFACT } from '../ui/dom';
 import { fromTriangles, triangulate } from './mesh';
-import { effVisible, newMaterial, newObject, sid, type Mat3, type MatMaps, type Obj3 } from './model';
+import { boneObject, effVisible, newMaterial, newObject, sid, type Mat3, type MatMaps, type Obj3 } from './model';
+import { setValue } from '../motion/keys';
+import { bakeKeys, boneKey, unwrapDeg } from './rig';
 import { round, type Studio3D } from './Studio3D';
 import { canvasToUrl } from './textures';
 import type { View3D } from './View3D';
@@ -46,6 +48,20 @@ function exportScene(s: Studio3D, view: View3D, onlySel: boolean): { scene: T.Sc
   const want = onlySel ? new Set(s.roots().flatMap(r => [r.id, ...sc.objects.filter(o => isDesc(sc.objects, o, r.id)).map(o => o.id)])) : null;
   const nodes = new Map<string, T.Object3D>();
   const tracks: T.KeyframeTrack[] = [];
+  // Huesos (se crean al necesitarlos, con sus padres): los de la raíz, en su sitio del mundo.
+  const bones = new Map<string, T.Bone>();
+  const boneOf = (id: string): T.Bone => {
+    let b = bones.get(id);
+    if (b) return b;
+    const o = s.obj(id)!;
+    b = new T.Bone(); b.name = o.name;
+    const par = o.parent ? s.obj(o.parent) : undefined;
+    const M = par?.kind === 'bone' ? s.localMatrix(o) : s.worldMatrix(o);
+    M.decompose(b.position, b.quaternion, b.scale);
+    if (par?.kind === 'bone') boneOf(par.id).add(b); else scene.add(b);
+    bones.set(id, b);
+    return b;
+  };
   for (const o of sc.objects) {
     if (o.kind !== 'mesh' || !o.mesh || !effVisible(sc, o) || (want && !want.has(o.id))) continue;
     const tr = triangulate(o.mesh, !!o.smooth);
@@ -56,7 +72,8 @@ function exportScene(s: Studio3D, view: View3D, onlySel: boolean): { scene: T.Sc
     for (const gr of tr.groups) g.addGroup(gr.start, gr.count, gr.mat);
     const slots = Math.max(1, ...o.mesh.m.map(x => x + 1));
     const ms = Array.from({ length: slots }, (_, i) => { const m = s.mat(o.mats?.[i] ?? o.mats?.[0] ?? ''); return m ? matOf(m) : new T.MeshStandardMaterial(); });
-    const mesh = new T.Mesh(g, ms.length === 1 ? ms[0] : ms);
+    const sk = o.skin && o.skin.n === o.mesh.v.length / 3 && o.skin.bones.every(b => s.obj(b)?.kind === 'bone') ? o.skin : null;
+    const mesh = sk ? new T.SkinnedMesh(g, ms.length === 1 ? ms[0] : ms) : new T.Mesh(g, ms.length === 1 ? ms[0] : ms);
     mesh.name = o.name;
     mesh.matrixAutoUpdate = false;
     mesh.matrix.copy(s.worldMatrix(o));
@@ -64,6 +81,21 @@ function exportScene(s: Studio3D, view: View3D, onlySel: boolean): { scene: T.Sc
     mesh.matrixAutoUpdate = true;
     scene.add(mesh);
     nodes.set(o.id, mesh);
+    if (sk) {
+      // Con esqueleto: huesos de verdad (glTF «skin»), sus pesos y la pose de enlace.
+      const nb = sk.bones.length, si = new Uint16Array(tr.vertOf.length * 4), sw = new Float32Array(tr.vertOf.length * 4);
+      tr.vertOf.forEach((v, i) => {
+        const sum = sk.wt[v * 4] + sk.wt[v * 4 + 1] + sk.wt[v * 4 + 2] + sk.wt[v * 4 + 3];
+        if (sum < 1e-4) { si[i * 4] = nb; sw[i * 4] = 1; return; }
+        for (let k = 0; k < 4; k++) { si[i * 4 + k] = sk.idx[v * 4 + k]; sw[i * 4 + k] = sk.wt[v * 4 + k] / sum; }
+      });
+      g.setAttribute('skinIndex', new T.Uint16BufferAttribute(si, 4)); g.setAttribute('skinWeight', new T.Float32BufferAttribute(sw, 4));
+      // El hueso «fijo» (vértices sin peso): sigue a la malla.
+      const fixed = new T.Bone(); fixed.name = `${o.name} (fijo)`; mesh.add(fixed);
+      const skel = new T.Skeleton([...sk.bones.map(b => boneOf(b)), fixed], [...sk.inv.map(a => new T.Matrix4().fromArray(a)), new T.Matrix4().fromArray(sk.bind).invert()]);
+      scene.updateMatrixWorld(true);
+      (mesh as unknown as T.SkinnedMesh).bind(skel, new T.Matrix4().fromArray(sk.bind));
+    }
     // Animación: se muestrea cada fotograma (así se exportan también curvas y jerarquías).
     if (hasKeys(s, o)) {
       const n = Math.max(2, Math.round(sc.dur * sc.fps) + 1), times: number[] = [], P: number[] = [], Q: number[] = [], S: number[] = [];
@@ -72,6 +104,16 @@ function exportScene(s: Studio3D, view: View3D, onlySel: boolean): { scene: T.Sc
       mesh.name = mesh.name || o.id;
       tracks.push(new T.VectorKeyframeTrack(`${mesh.uuid}.position`, times, P), new T.QuaternionKeyframeTrack(`${mesh.uuid}.quaternion`, times, Q), new T.VectorKeyframeTrack(`${mesh.uuid}.scale`, times, S));
     }
+  }
+  // Animación de los huesos (cada fotograma, de sus keyframes).
+  for (const [id, b] of bones) {
+    const o = s.obj(id)!;
+    if (!hasKeys(s, o)) continue;
+    const local = s.obj(o.parent ?? '')?.kind === 'bone';
+    const n = Math.max(2, Math.round(sc.dur * sc.fps) + 1), times: number[] = [], P: number[] = [], Q: number[] = [], S: number[] = [];
+    const p = new T.Vector3(), q = new T.Quaternion(), sv = new T.Vector3();
+    for (let i = 0; i < n; i++) { const t = (i / (n - 1)) * sc.dur; times.push(t); (local ? s.localMatrix(o, t) : s.worldMatrix(o, t)).decompose(p, q, sv); P.push(p.x, p.y, p.z); Q.push(q.x, q.y, q.z, q.w); S.push(sv.x, sv.y, sv.z); }
+    tracks.push(new T.VectorKeyframeTrack(`${b.uuid}.position`, times, P), new T.QuaternionKeyframeTrack(`${b.uuid}.quaternion`, times, Q), new T.VectorKeyframeTrack(`${b.uuid}.scale`, times, S));
   }
   return { scene, anims: tracks.length ? [new T.AnimationClip(sc.name, sc.dur, tracks)] : [] };
 }
@@ -122,13 +164,13 @@ function objMtl(scene: T.Scene): string {
 
 // ---------------------------------------------------------------- importar modelos
 
-export const MODEL_ACCEPT = '.zip,.glb,.gltf,.fbx,.obj,.mtl,.dae,.ply,.3mf,.stl,.bin,.png,.jpg,.jpeg,.webp,.tga,.bmp,.blend';
-const MODEL_EXTS = ['glb', 'gltf', 'fbx', 'obj', 'dae', 'ply', '3mf', 'stl'];
+export const MODEL_ACCEPT = '.zip,.glb,.gltf,.fbx,.obj,.mtl,.dae,.ply,.3mf,.stl,.bin,.png,.jpg,.jpeg,.webp,.tga,.bmp,.blend,.bvh';
+const MODEL_EXTS = ['glb', 'gltf', 'fbx', 'obj', 'dae', 'ply', '3mf', 'stl', 'bvh'];
 /** Máximo de triángulos de un modelo importado (todas sus piezas e instancias). */
 const MAX_TRIS = 400000;
 
 /** Lee el modelo de cualquier formato admitido con sus archivos de apoyo (.bin, texturas, .mtl). */
-async function loadModel(main: File, side: Map<string, string>): Promise<{ root: T.Object3D; anims: number }> {
+async function loadModel(main: File, side: Map<string, string>): Promise<{ root: T.Object3D; anims: number; clips?: T.AnimationClip[] }> {
   const ext = main.name.split('.').pop()!.toLowerCase();
   const buf = await main.arrayBuffer();
   const text = () => new TextDecoder().decode(buf);
@@ -156,20 +198,26 @@ async function loadModel(main: File, side: Map<string, string>): Promise<{ root:
       const gl = new (await import('three/examples/jsm/loaders/GLTFLoader.js')).GLTFLoader(mgr);
       const draco = new (await import('three/examples/jsm/loaders/DRACOLoader.js')).DRACOLoader(mgr); draco.setDecoderPath('draco/'); gl.setDRACOLoader(draco);
       gl.setMeshoptDecoder((await import('three/examples/jsm/libs/meshopt_decoder.module.js')).MeshoptDecoder);
-      try { const r = await gl.parseAsync(ext === 'glb' ? buf : text(), ''); return { root: r.scene, anims: r.animations.length }; }
+      try { const r = await gl.parseAsync(ext === 'glb' ? buf : text(), ''); return { root: r.scene, anims: r.animations.length, clips: r.animations }; }
       finally { draco.dispose(); }
     }
-    case 'fbx': { const r = new (await import('three/examples/jsm/loaders/FBXLoader.js')).FBXLoader(mgr).parse(buf, ''); return settle({ root: r, anims: r.animations?.length ?? 0 }); }
+    case 'fbx': { const r = new (await import('three/examples/jsm/loaders/FBXLoader.js')).FBXLoader(mgr).parse(buf, ''); return settle({ root: r, anims: r.animations?.length ?? 0, clips: r.animations ?? [] }); }
     case 'obj': {
       const ol = new (await import('three/examples/jsm/loaders/OBJLoader.js')).OBJLoader(mgr);
       const mtl = [...side.keys()].find(k => k.endsWith('.mtl'));
       if (mtl) { const mt = await new (await import('three/examples/jsm/loaders/MTLLoader.js')).MTLLoader(mgr).loadAsync(side.get(mtl)!); mt.preload(); ol.setMaterials(mt); }
       return settle({ root: ol.parse(text()), anims: 0 });
     }
-    case 'dae': { const r = new (await import('three/examples/jsm/loaders/ColladaLoader.js')).ColladaLoader(mgr).parse(text(), ''); return settle({ root: r.scene, anims: r.scene.animations?.length ?? 0 }); }
+    case 'dae': { const r = new (await import('three/examples/jsm/loaders/ColladaLoader.js')).ColladaLoader(mgr).parse(text(), ''); return settle({ root: r.scene, anims: r.scene.animations?.length ?? 0, clips: r.scene.animations ?? [] }); }
     case 'ply': { const g = new (await import('three/examples/jsm/loaders/PLYLoader.js')).PLYLoader(mgr).parse(buf); return { root: g.index ? new T.Mesh(g, new T.MeshStandardMaterial({ color: '#b8b2c8' })) : new T.Points(g), anims: 0 }; }
     case '3mf': return { root: new (await import('three/examples/jsm/loaders/3MFLoader.js')).ThreeMFLoader(mgr).parse(buf), anims: 0 };
     case 'stl': { const g = new (await import('three/examples/jsm/loaders/STLLoader.js')).STLLoader().parse(buf); return { root: new T.Mesh(g, new T.MeshStandardMaterial({ color: '#b8b2c8' })), anims: 0 }; }
+    case 'bvh': {
+      // Captura de movimiento: sólo esqueleto y animación.
+      const r = new (await import('three/examples/jsm/loaders/BVHLoader.js')).BVHLoader().parse(text());
+      const root = new T.Group(); root.add(r.skeleton.bones[0]);
+      return { root, anims: 1, clips: [r.clip] };
+    }
     case 'blend': throw new Error('Los archivos .blend no se pueden leer directamente. En Blender: Archivo → Exportar → glTF 2.0 (.glb). Para las partículas, activa «Instancias de GPU» (Mesh → GPU Instances) o conviértelas antes con Objeto → Aplicar → Hacer reales las instancias.');
     default: throw new Error('Formato no admitido (GLB, glTF, FBX, OBJ, DAE, PLY, 3MF o STL).');
   }
@@ -253,7 +301,7 @@ const DECODERS: Record<string, string> = { 'draco_wasm_wrapper.js': dracoWrapper
  * pieza por malla; las nubes de puntos (cachés de partículas) se vuelven pequeñas
  * gotas. Se pueden elegir a la vez el modelo y sus archivos (.bin, texturas, .mtl).
  */
-export async function importModel(s: Studio3D, files: File | File[]): Promise<{ pieces: number; instances: number; points: number; anims: number; name: string; untextured: number; textures: number; groupId: string }> {
+export async function importModel(s: Studio3D, files: File | File[]): Promise<{ pieces: number; instances: number; points: number; anims: number; name: string; untextured: number; textures: number; groupId: string; bones: number; animated: boolean }> {
   let list = Array.isArray(files) ? files : [files];
   // .zip (como los de Sketchfab): se abre y se usan sus archivos (modelo, .bin y carpeta de texturas).
   const zips = list.filter(f => f.name.toLowerCase().endsWith('.zip'));
@@ -270,19 +318,23 @@ export async function importModel(s: Studio3D, files: File | File[]): Promise<{ 
   const ORDER = ['glb', 'gltf', 'fbx', 'obj', 'dae', '3mf', 'ply', 'stl'];
   const extOf = (f: File) => f.name.split('.').pop()!.toLowerCase();
   const main = [...list].filter(f => MODEL_EXTS.includes(extOf(f))).sort((a, b) => ORDER.indexOf(extOf(a)) - ORDER.indexOf(extOf(b)))[0] ?? list.find(f => f.name.toLowerCase().endsWith('.blend'));
-  if (!main) throw new Error('Elige el archivo del modelo (GLB, glTF, FBX, OBJ, DAE, PLY, 3MF o STL), y si hace falta sus texturas y .bin.');
+  if (!main) throw new Error('Elige el archivo del modelo (GLB, glTF, FBX, OBJ, DAE, PLY, 3MF, STL o BVH), y si hace falta sus texturas y .bin.');
   const side = new Map<string, string>();
   for (const f of list) if (f !== main) side.set(f.name.toLowerCase(), URL.createObjectURL(f));
-  let loaded: { root: T.Object3D; anims: number };
+  let loaded: { root: T.Object3D; anims: number; clips?: T.AnimationClip[] };
   try { loaded = await loadModel(main, side); }
   finally { setTimeout(() => { for (const u of side.values()) URL.revokeObjectURL(u); }, 30000); }
   const root = loaded.root;
   root.updateMatrixWorld(true);
   const meshes: T.Mesh[] = [], points: T.Points[] = [];
   root.traverse(o => { if (o instanceof T.Mesh && o.geometry?.attributes.position) meshes.push(o); else if (o instanceof T.Points && o.geometry?.attributes.position) points.push(o); });
-  if (!meshes.length && !points.length) throw new Error('El archivo no tiene mallas.');
+  // Sólo esqueleto (BVH, FBX de animación sin personaje): se importan los huesos con su animación.
+  const looseBones: T.Object3D[] = [];
+  if (!meshes.length && !points.length) root.traverse(o => { if ((o as T.Bone).isBone) looseBones.push(o); });
+  if (!meshes.length && !points.length && !looseBones.length) throw new Error('El archivo no tiene mallas.');
   // Escala: que el modelo quepa en unos 4 m si viene en otra unidad (cm de FBX, km…).
   const box = new T.Box3().setFromObject(root);
+  for (const o of looseBones) box.expandByPoint(new T.Vector3().setFromMatrixPosition(o.matrixWorld));
   const size = box.getSize(new T.Vector3()).length();
   const k = size > 40 ? 4 / size : size < 0.05 && size > 0 ? 1 / size : 1;
   const mats: Mat3[] = [], texs: { id: string; name: string; src: string }[] = [];
@@ -340,17 +392,20 @@ export async function importModel(s: Studio3D, files: File | File[]): Promise<{ 
   const S = new T.Matrix4().makeScale(k, k, k);
   let tris = 0, instances = 0, nPoints = 0;
   const triCount = (g: T.BufferGeometry) => (g.index ? g.index.count : g.attributes.position.count) / 3;
-  const addPiece = (g: T.BufferGeometry, ms: T.Material[], name: string) => {
+  const addPiece = (g: T.BufferGeometry, ms: T.Material[], name: string, src?: number[]): Obj3 | undefined => {
     const pos = g.attributes.position.array as ArrayLike<number>;
     const uv = g.attributes.uv?.array as ArrayLike<number> | undefined;
     const groups = g.groups.length ? g.groups.map(x => ({ start: x.start, count: x.count, mat: x.materialIndex ?? 0 })) : undefined;
-    const m = fromTriangles(pos, g.index ? g.index.array : null, uv ?? null, groups);
+    const m = fromTriangles(pos, g.index ? g.index.array : null, uv ?? null, groups, src);
     g.dispose();
     if (!m.f.length) return;
     const o = newObject('mesh', name || `Pieza ${objs.length + 1}`);
     o.mesh = m; o.mats = ms.map(toMat); o.smooth = true; o.parent = group.id;
     objs.push(o);
+    return o;
   };
+  // Personajes con esqueleto: cada malla recuerda de qué vértice original sale cada uno (para sus pesos).
+  const skinned: { o: Obj3; mesh: T.SkinnedMesh; src: number[] }[] = [];
   for (const mesh of meshes) {
     const ms = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     const base = mesh.geometry as T.BufferGeometry;
@@ -372,6 +427,13 @@ export async function importModel(s: Studio3D, files: File | File[]): Promise<{ 
     }
     if (tris + triCount(base) > MAX_TRIS) throw new Error(`Modelo demasiado grande (más de ${MAX_TRIS / 1000} 000 triángulos). Redúcelo en Blender con el modificador «Diezmar» (Decimate).`);
     tris += triCount(base);
+    const sm = mesh as T.SkinnedMesh;
+    if (sm.isSkinnedMesh && sm.skeleton && base.attributes.skinIndex && base.attributes.skinWeight) {
+      const src: number[] = [];
+      const o = addPiece(base.clone().applyMatrix4(mesh.matrixWorld.clone().premultiply(S)), ms, mesh.name, src);
+      if (o) skinned.push({ o, mesh: sm, src });
+      continue;
+    }
     addPiece(base.clone().applyMatrix4(mesh.matrixWorld.clone().premultiply(S)), ms, mesh.name);
   }
   // Nubes de puntos (caché de partículas exportada como puntos): una gota pequeña por punto.
@@ -388,15 +450,189 @@ export async function importModel(s: Studio3D, files: File | File[]): Promise<{ 
     const pm = pts.material as T.PointsMaterial;
     addPiece(merged, [new T.MeshStandardMaterial({ color: pm.color ?? new T.Color('#ffffff'), name: 'Partículas' })], `${pts.name || 'Partículas'} (${n} puntos)`);
   }
-  if (!objs.length) throw new Error('El modelo no tiene caras que se puedan importar.');
+  if (!objs.length && !looseBones.length) throw new Error('El modelo no tiene caras que se puedan importar.');
   // El grupo, apoyado en el suelo y centrado.
   const b = new T.Box3();
+  for (const o of looseBones) b.expandByPoint(new T.Vector3().setFromMatrixPosition(o.matrixWorld).applyMatrix4(S));
   for (const o of objs) for (let i = 0; i < o.mesh!.v.length; i += 3) b.expandByPoint(new T.Vector3(o.mesh!.v[i], o.mesh!.v[i + 1], o.mesh!.v[i + 2]));
   const c = b.getCenter(new T.Vector3());
   for (const o of objs) for (let i = 0; i < o.mesh!.v.length; i += 3) { o.mesh!.v[i] = round(o.mesh!.v[i] - c.x); o.mesh!.v[i + 1] = round(o.mesh!.v[i + 1] - b.min.y); o.mesh!.v[i + 2] = round(o.mesh!.v[i + 2] - c.z); }
-  s.edit(`Importar ${main.name}`, (st, sc) => { st.materials.push(...mats); st.textures.push(...texs); group.name = s.uniqueName(sc, group.name); sc.objects.push(group, ...objs); });
+  // Esqueletos: huesos (con la misma escala y el mismo centrado que las mallas), pesos y animación.
+  const S2 = new T.Matrix4().makeTranslation(-c.x, -b.min.y, -c.z).multiply(S);
+  const rig = skinned.length || looseBones.length ? buildRig(skinned, S2, group.id, loaded.clips ?? [], looseBones) : null;
+  s.edit(`Importar ${main.name}`, (st, sc) => {
+    st.materials.push(...mats); st.textures.push(...texs); group.name = s.uniqueName(sc, group.name); sc.objects.push(group, ...objs);
+    if (rig) { sc.objects.push(...rig.objs); if (rig.dur > 0) sc.dur = Math.max(sc.dur, Math.ceil(rig.dur * 10) / 10); }
+  });
   s.select([group.id]);
-  return { pieces: objs.length, instances, points: nPoints, anims: loaded.anims, name: group.name, untextured, textures: texs.length, groupId: group.id };
+  return { pieces: objs.length, instances, points: nPoints, anims: loaded.anims, name: group.name, untextured, textures: texs.length, groupId: group.id, bones: rig?.bones ?? 0, animated: !!rig?.dur };
+}
+
+/** Matriz redondeada (para guardar). */
+const r16 = (m: T.Matrix4) => Array.from(m.elements, x => Math.round(x * 1e6) / 1e6);
+const D = 180 / Math.PI;
+/** Transformación (posición, giro en grados, escala) de una matriz local. */
+function tfOf(L: T.Matrix4, prev?: number[]): number[] {
+  const p = new T.Vector3(), q = new T.Quaternion(), sc = new T.Vector3();
+  L.decompose(p, q, sc);
+  const e = new T.Euler().setFromQuaternion(q);
+  let rx = e.x * D, ry = e.y * D, rz = e.z * D;
+  if (prev) { rx = unwrapDeg(prev[3], rx); ry = unwrapDeg(prev[4], ry); rz = unwrapDeg(prev[5], rz); }
+  return [p.x, p.y, p.z, rx, ry, rz, sc.x, sc.y, sc.z];
+}
+const TFK = ['px', 'py', 'pz', 'rx', 'ry', 'rz', 'sx', 'sy', 'sz'] as const;
+/** Muestras (una por fotograma) → keyframes; si no cambia, valor fijo. */
+function putChannel(o: Obj3, k: typeof TFK[number], times: number[], vals: number[], t0 = 0) {
+  const tol = k.startsWith('r') ? 0.05 : k.startsWith('s') ? 0.0005 : 0.0002;
+  const keys = bakeKeys(times, vals, tol);
+  const p = o.tf[k];
+  if (!keys) { if (t0 === 0 && !p.k?.length) p.v = Math.round(vals[0] * 10000) / 10000; else setValue(p, t0, Math.round(vals[0] * 10000) / 10000, true); return; }
+  const end = t0 + times[times.length - 1];
+  p.k = [...(p.k ?? []).filter(x => x.t < t0 - 1e-6 || x.t > end + 1e-6), ...keys.map(x => ({ ...x, t: Math.round((x.t + t0) * 10000) / 10000 }))].sort((a, b) => a.t - b.t);
+}
+/**
+ * Esqueleto de un modelo importado: un hueso por hueso del archivo (misma jerarquía),
+ * los pesos de cada malla y la primera animación como keyframes de los huesos.
+ */
+function buildRig(skinned: { o: Obj3; mesh: T.SkinnedMesh; src: number[] }[], S2: T.Matrix4, groupId: string, clips: T.AnimationClip[], loose: T.Object3D[] = []): { objs: Obj3[]; bones: number; dur: number } {
+  const all = new Set<T.Object3D>(loose);
+  for (const { mesh } of skinned) for (const b of mesh.skeleton.bones) if (b) all.add(b);
+  const depth = (b: T.Object3D) => { let d = 0, p = b.parent; while (p) { d++; p = p.parent; } return d; };
+  const bones = [...all].sort((a, b) => depth(a) - depth(b));
+  const rigGroup = newObject('group', 'Esqueleto');
+  rigGroup.parent = groupId;
+  const ids = new Map<T.Object3D, Obj3>();
+  const objs: Obj3[] = [rigGroup];
+  const localOf = (b: T.Object3D) => (all.has(b.parent!) ? b.matrix.clone() : S2.clone().multiply(b.matrixWorld));
+  for (const b of bones) {
+    const o = boneObject(b.name || `Hueso ${ids.size + 1}`);
+    o.parent = all.has(b.parent!) ? ids.get(b.parent!)!.id : rigGroup.id;
+    const v = tfOf(localOf(b));
+    TFK.forEach((k, i) => { o.tf[k].v = Math.round(v[i] * 10000) / 10000; });
+    // Cola: hacia el primer hueso hijo (o, si no tiene, siguiendo la dirección desde su padre).
+    const child = b.children.find(c => all.has(c));
+    let tail: T.Vector3;
+    if (child) tail = child.position.clone();
+    else { const q = b.quaternion.clone().invert(); tail = b.position.clone().applyQuaternion(q).multiplyScalar(0.5); }
+    if (tail.lengthSq() < 1e-10) tail.set(0, 0.05 / Math.max(1e-6, new T.Vector3().setFromMatrixScale(S2.clone().multiply(b.matrixWorld)).x), 0);
+    o.bone!.tail = [tail.x, tail.y, tail.z].map(x => Math.round(x * 1e5) / 1e5) as [number, number, number];
+    o.bone!.rest = [...v].map(x => Math.round(x * 10000) / 10000);
+    ids.set(b, o); objs.push(o);
+  }
+  // Pesos: los del archivo, por vértice original.
+  const S2i = S2.clone().invert();
+  for (const { o, mesh, src } of skinned) {
+    const sk = mesh.skeleton, si = mesh.geometry.attributes.skinIndex, sw = mesh.geometry.attributes.skinWeight;
+    const n = src.length, idx = new Array<number>(n * 4), wt = new Array<number>(n * 4);
+    for (let i = 0; i < n; i++) for (let k = 0; k < 4; k++) { idx[i * 4 + k] = si.getComponent(src[i], k); wt[i * 4 + k] = Math.round(sw.getComponent(src[i], k) * 1000) / 1000; }
+    const toFile = mesh.bindMatrix.clone().multiply(mesh.matrixWorld.clone().invert()).multiply(S2i);
+    o.skin = { bones: sk.bones.map(b => ids.get(b)?.id ?? ''), idx, wt, bind: r16(new T.Matrix4()), inv: sk.boneInverses.map(m => r16(m.clone().multiply(toFile))), n, ver: 1 };
+  }
+  // Animación: se muestrea cada fotograma (30 por segundo) y se guardan sólo los keyframes necesarios.
+  const clip = clips.find(c => c.tracks.length);
+  let dur = 0;
+  if (clip && bones.length) {
+    const root = bones[0].parent ? (() => { let r: T.Object3D = bones[0]; while (r.parent) r = r.parent; return r; })() : bones[0];
+    const mixer = new T.AnimationMixer(root);
+    mixer.clipAction(clip).setLoop(T.LoopOnce, 1).play().clampWhenFinished = true;
+    const fps = 30, N = Math.max(2, Math.round(clip.duration * fps) + 1), times: number[] = [];
+    const vals = new Map<T.Object3D, number[][]>(bones.map(b => [b, []]));
+    for (let i = 0; i < N; i++) {
+      const t = Math.min(clip.duration, i / fps); times.push(t);
+      mixer.setTime(t); root.updateMatrixWorld(true);
+      for (const b of bones) { const arr = vals.get(b)!; arr.push(tfOf(localOf(b), arr[arr.length - 1])); }
+    }
+    mixer.stopAllAction(); mixer.uncacheRoot(root);
+    for (const b of bones) { const o = ids.get(b)!, arr = vals.get(b)!; TFK.forEach((k, j) => putChannel(o, k, times, arr.map(x => x[j]))); }
+    dur = clip.duration;
+  }
+  return { objs, bones: bones.length, dur };
+}
+
+/** Sinónimos para pasar animaciones entre esqueletos (Mixamo y el esqueleto humano de YOSADRAW). */
+const ALIAS: Record<string, string> = {
+  hips: 'cadera', spine: 'columna', spine2: 'pecho', neck: 'cuello', head: 'cabeza',
+  leftshoulder: 'hombrol', leftarm: 'brazol', leftforearm: 'antebrazol', lefthand: 'manol', leftupleg: 'muslol', leftleg: 'piernal', leftfoot: 'piel',
+  rightshoulder: 'hombror', rightarm: 'brazor', rightforearm: 'antebrazor', righthand: 'manor', rightupleg: 'muslor', rightleg: 'piernar', rightfoot: 'pier',
+};
+/**
+ * Pone la animación de un archivo (Mixamo, FBX, GLB, BVH) en los huesos de un
+ * esqueleto, emparejándolos por nombre. Se pasa el giro de cada hueso respecto a su
+ * pose de reposo (en el mundo), así vale aunque los ejes de los huesos sean distintos;
+ * la cadera se desplaza a escala de la altura del personaje. Se pone a partir del
+ * tiempo actual (para encadenar varias animaciones).
+ */
+export async function importAnimation(s: Studio3D, file: File, rigId: string): Promise<{ name: string; bones: number; dur: number; more: number }> {
+  const { root, clips } = await loadModel(file, new Map());
+  const clip = (clips ?? []).find(c => c.tracks.length);
+  if (!clip) throw new Error('El archivo no trae animaciones.');
+  const tgt = s.rigBones(rigId);
+  if (!tgt.length) throw new Error('El esqueleto no tiene huesos.');
+  const byKey = new Map<string, Obj3>();
+  for (const b of tgt) { const k = boneKey(b.name); if (!byKey.has(k)) byKey.set(k, b); }
+  root.updateMatrixWorld(true);
+  const src: T.Object3D[] = [];
+  root.traverse(o => { if ((o as T.Bone).isBone || o.type === 'Bone') src.push(o); });
+  if (!src.length) root.traverse(o => { if (o !== root && o.name) src.push(o); });
+  const pairs: { a: T.Object3D; b: Obj3 }[] = [];
+  const used = new Set<string>();
+  for (const a of src) {
+    const k = boneKey(a.name), b = byKey.get(k) ?? byKey.get(ALIAS[k] ?? '');
+    if (b && !used.has(b.id)) { pairs.push({ a, b }); used.add(b.id); }
+  }
+  if (!pairs.length) throw new Error('Ningún hueso del archivo coincide por nombre con los de este esqueleto (Hips, Spine, LeftArm… o Cadera, Columna, Brazo.L…).');
+  // Reposo: el del archivo (como viene) y el del esqueleto (su pose de reposo guardada).
+  const D2R = Math.PI / 180;
+  const restLocal = (o: Obj3) => { const r = o.bone?.rest; if (!r) return s.localMatrix(o); return new T.Matrix4().compose(new T.Vector3(r[0], r[1], r[2]), new T.Quaternion().setFromEuler(new T.Euler(r[3] * D2R, r[4] * D2R, r[5] * D2R)), new T.Vector3(r[6], r[7], r[8])); };
+  const pairOf = new Map(pairs.map(p => [p.b.id, p]));
+  const tSet = new Set(tgt.map(b => b.id));
+  const parentW = (o: Obj3, cur: Map<string, T.Matrix4>) => (o.parent && tSet.has(o.parent) ? cur.get(o.parent)! : o.parent ? s.worldMatrix(s.obj(o.parent)!) : new T.Matrix4());
+  const depth = (o: Obj3) => { let d = 0, p = o.parent; while (p) { d++; p = s.obj(p)?.parent ?? null; } return d; };
+  const order = [...tgt].sort((a, b) => depth(a) - depth(b));
+  const restW = new Map<string, T.Matrix4>();
+  for (const o of order) restW.set(o.id, parentW(o, restW).clone().multiply(restLocal(o)));
+  const srcRest = new Map(pairs.map(p => [p.b.id, { q: new T.Quaternion().setFromRotationMatrix(new T.Matrix4().extractRotation(p.a.matrixWorld)), pos: new T.Vector3().setFromMatrixPosition(p.a.matrixWorld) }]));
+  // La cadera (el primer hueso emparejado sin padre emparejado) es la que se desplaza.
+  const mover = pairs.find(p => { let x = p.b.parent; while (x) { if (pairOf.has(x)) return false; x = s.obj(x)?.parent ?? null; } return true; })!;
+  const groundOf = (y: number, base: number) => Math.max(1e-6, y - base);
+  const rigBase = new T.Vector3().setFromMatrixPosition(parentW(order[0], restW)).y;
+  const tgtH = groundOf(new T.Vector3().setFromMatrixPosition(restW.get(mover.b.id)!).y, rigBase);
+  const box = new T.Box3().setFromObject(root);
+  const srcH = groundOf(srcRest.get(mover.b.id)!.pos.y, Number.isFinite(box.min.y) ? Math.min(box.min.y, 0) : 0);
+  const ratio = tgtH / srcH;
+  const mixer = new T.AnimationMixer(root);
+  mixer.clipAction(clip).setLoop(T.LoopOnce, 1).play().clampWhenFinished = true;
+  const fps = s.scene.fps || 30, N = Math.max(2, Math.round(clip.duration * fps) + 1), times: number[] = [];
+  const vals = new Map<string, number[][]>(pairs.map(p => [p.b.id, []]));
+  const tmpQ = new T.Quaternion(), p0 = new T.Vector3(), s0 = new T.Vector3(), q0 = new T.Quaternion();
+  for (let i = 0; i < N; i++) {
+    const t = Math.min(clip.duration, i / fps); times.push(t);
+    mixer.setTime(t); root.updateMatrixWorld(true);
+    const cur = new Map<string, T.Matrix4>();
+    for (const o of order) {
+      const pr = pairOf.get(o.id), P = parentW(o, cur);
+      if (!pr) { cur.set(o.id, P.clone().multiply(restLocal(o))); continue; }
+      const sr = srcRest.get(o.id)!, R = restW.get(o.id)!;
+      R.decompose(p0, q0, s0);
+      // Giro en el mundo = (giro del archivo respecto a su reposo) · reposo del hueso.
+      tmpQ.setFromRotationMatrix(new T.Matrix4().extractRotation(pr.a.matrixWorld)).multiply(sr.q.clone().invert());
+      const q = tmpQ.clone().multiply(q0);
+      let pos: T.Vector3;
+      if (pr === mover) pos = p0.clone().add(new T.Vector3().setFromMatrixPosition(pr.a.matrixWorld).sub(sr.pos).multiplyScalar(ratio));
+      else pos = new T.Vector3().setFromMatrixPosition(P.clone().multiply(restLocal(o)));
+      const W = new T.Matrix4().compose(pos, q, s0);
+      cur.set(o.id, W);
+      const arr = vals.get(o.id)!;
+      arr.push(tfOf(P.clone().invert().multiply(W), arr[arr.length - 1]));
+    }
+  }
+  mixer.stopAllAction(); mixer.uncacheRoot(root);
+  const t0 = s.localTime();
+  s.edit(`Importar animación ${clip.name || file.name}`, (_st, sc) => {
+    for (const p of pairs) { const o = sc.objects.find(x => x.id === p.b.id)!; const arr = vals.get(p.b.id)!; TFK.forEach((k, j) => putChannel(o, k, times, arr.map(x => x[j]), t0)); }
+    sc.dur = Math.max(sc.dur, Math.ceil((t0 + clip.duration) * 10) / 10);
+  });
+  return { name: clip.name || file.name.replace(/\.[^.]+$/, ''), bones: pairs.length, dur: clip.duration, more: (clips ?? []).filter(c => c.tracks.length).length - 1 };
 }
 
 // ---------------------------------------------------------------- render de animaciones

@@ -206,11 +206,12 @@ export function pyramid(w = 1, h = 1, d = 1, sides = 4): Mesh {
 }
 
 /** Malla desde triángulos (importar), uniendo vértices en la misma posición. */
-export function fromTriangles(pos: ArrayLike<number>, index: ArrayLike<number> | null, uv?: ArrayLike<number> | null, groups?: { start: number; count: number; mat: number }[]): Mesh {
+/** `src` (opcional) recibe, para cada vértice nuevo, el índice del vértice original del que sale. */
+export function fromTriangles(pos: ArrayLike<number>, index: ArrayLike<number> | null, uv?: ArrayLike<number> | null, groups?: { start: number; count: number; mat: number }[], src?: number[]): Mesh {
   const v: number[] = [], f: number[][] = [], mats: number[] = [], uvs: (number[] | null)[] = [];
   const map = new Map<string, number>();
   const key = (i: number) => `${Math.round(pos[i * 3] * 1e5)},${Math.round(pos[i * 3 + 1] * 1e5)},${Math.round(pos[i * 3 + 2] * 1e5)}`;
-  const vid = (i: number) => { const k = key(i); let n = map.get(k); if (n === undefined) { n = v.length / 3; map.set(k, n); v.push(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]); } return n; };
+  const vid = (i: number) => { const k = key(i); let n = map.get(k); if (n === undefined) { n = v.length / 3; map.set(k, n); v.push(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]); src?.push(i); } return n; };
   const n = index ? index.length : pos.length / 3;
   const matOf = (t: number) => groups?.find(g => t >= g.start && t < g.start + g.count)?.mat ?? 0;
   for (let t = 0; t + 2 < n; t += 3) {
@@ -474,6 +475,8 @@ export interface Tris {
   groups: { start: number; count: number; mat: number }[];
   /** Cara de cada triángulo (para elegir caras con el ratón). */
   faceOf: Uint32Array;
+  /** Vértice de la malla de cada esquina (para los pesos de los huesos). */
+  vertOf: Uint32Array;
 }
 
 /**
@@ -486,7 +489,7 @@ export function triangulate(m: Mesh, smooth = false, uvScale = 1): Tris {
   // Agrupar por material.
   tris.sort((a, b) => (m.m[a.f] ?? 0) - (m.m[b.f] ?? 0));
   const n = tris.length;
-  const pos = new Float32Array(n * 9), normal = new Float32Array(n * 9), uv = new Float32Array(n * 6), faceOf = new Uint32Array(n);
+  const pos = new Float32Array(n * 9), normal = new Float32Array(n * 9), uv = new Float32Array(n * 6), faceOf = new Uint32Array(n), vertOf = new Uint32Array(n * 3);
   const fn = m.f.map(f => faceNormal(m, f));
   let vn: V3[] = [];
   if (smooth) {
@@ -507,6 +510,7 @@ export function triangulate(m: Mesh, smooth = false, uvScale = 1): Tris {
     t.i.forEach((vi, c) => {
       const p = vget(m, vi);
       pos.set(p, k * 9 + c * 3);
+      vertOf[k * 3 + c] = vi;
       normal.set(smooth ? vn[vi] : N, k * 9 + c * 3);
       const corner = face.indexOf(vi);
       if (fuv && corner >= 0) { uv[k * 6 + c * 2] = fuv[corner * 2]; uv[k * 6 + c * 2 + 1] = fuv[corner * 2 + 1]; }
@@ -516,7 +520,7 @@ export function triangulate(m: Mesh, smooth = false, uvScale = 1): Tris {
       }
     });
   });
-  return { pos, normal, uv, groups, faceOf };
+  return { pos, normal, uv, groups, faceOf, vertOf };
 }
 
 /** Triángulos de una cara (índices de vértice). */

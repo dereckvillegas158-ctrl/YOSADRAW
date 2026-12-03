@@ -13,7 +13,7 @@ import { box, capsule, cone, cylinder, plane, pyramid, sphere, torus, type Mesh 
 
 export const S3D_VERSION = 1;
 export type PrimType = 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'plane' | 'capsule' | 'pyramid';
-export type ObjKind = 'mesh' | 'group' | 'light' | 'camera';
+export type ObjKind = 'mesh' | 'group' | 'light' | 'camera' | 'bone';
 export type LightType = 'dir' | 'point' | 'spot' | 'amb' | 'hemi';
 
 export interface Tf3 { px: Prop; py: Prop; pz: Prop; rx: Prop; ry: Prop; rz: Prop; sx: Prop; sy: Prop; sz: Prop }
@@ -61,6 +61,39 @@ export interface Obj3 {
   style?: ObjStyle;
   /** Comportamiento de una luz en vivo. */
   lightFx?: 'none' | 'flicker' | 'pulse' | 'orbit';
+  /** Hueso de un esqueleto (rig): sus hijos son otros huesos; se posa y anima como cualquier objeto. */
+  bone?: Bone3;
+  /** Malla deformada por un esqueleto: pesos de cada vértice y pose de enlace. */
+  skin?: Skin3;
+}
+/**
+ * Hueso: va de su origen (cabeza) a `tail` (cola, en sus coordenadas locales; los
+ * creados aquí apuntan a +Y). `rest` = su transformación local en la pose de reposo
+ * (la de cuando se enlazó la malla), para «Restablecer pose».
+ */
+export interface Bone3 {
+  tail: [number, number, number];
+  /** Deforma la malla (si no, sólo sirve de control: objetivo de IK, raíz…). */
+  deform: boolean;
+  rest?: number[];
+  /** Cinemática inversa: la cola de este hueso alcanza el objetivo moviendo `chain` huesos (él y sus padres). */
+  ik?: { target: string | null; chain: number; pole: string | null; on: boolean };
+  /** Apuntar a un objeto (la cola mira al objetivo): cabeza, ojos, torretas… */
+  look?: { target: string | null; on: boolean };
+  color?: string;
+}
+/** Pesos de una malla: hasta 4 huesos por vértice. */
+export interface Skin3 {
+  /** Huesos (ids de objetos) a los que apuntan los índices. */
+  bones: string[];
+  /** 4 índices y 4 pesos por vértice. */
+  idx: number[]; wt: number[];
+  /** Matriz del mundo de la malla al enlazar (16) e inversas de las de los huesos (16 cada una). */
+  bind: number[]; inv: number[][];
+  /** Vértices al enlazar (si la geometría cambia de número de vértices, se recalculan). */
+  n: number;
+  /** Versión (cambia al pintar pesos: el visor rehace los atributos). */
+  ver: number;
 }
 /** Líquidos del modo En vivo. */
 export type LiquidType = 'blood' | 'water' | 'lava' | 'slime' | 'paint' | 'ink';
@@ -539,6 +572,12 @@ export function genObject(t: GenType, mats: string[], at: [number, number, numbe
   o.smooth = t === 'tree' || t === 'terrain';
   return o;
 }
+export function boneObject(name: string, at: [number, number, number] = [0, 0, 0], len = 0.5): Obj3 {
+  const o = newObject('bone', name, at);
+  o.bone = { tail: [0, len, 0], deform: true };
+  o.castShadow = false;
+  return o;
+}
 export function lightObject(type: LightType, at: [number, number, number] = [3, 5, 3]): Obj3 {
   const o = newObject('light', { dir: 'Luz direccional', point: 'Luz puntual', spot: 'Foco', amb: 'Luz ambiental', hemi: 'Luz de entorno' }[type], at);
   o.light = { type, color: prop('#ffffff'), intensity: prop(type === 'dir' ? 2.5 : type === 'amb' ? 0.4 : type === 'hemi' ? 0.8 : type === 'spot' ? 30 : 20), dist: 0, angle: prop(35), shadow: type === 'dir' || type === 'spot', ground: '#6b5a48' };
@@ -719,7 +758,7 @@ export function normalizeStudio(v: unknown): Studio3 | null {
     sc.env = isObj(sc.env) ? { ...base.scenes[0].env, ...sc.env } : base.scenes[0].env;
     sc.fps = isNum(sc.fps) && sc.fps > 0 ? Math.min(120, sc.fps) : 30;
     sc.dur = isNum(sc.dur) && sc.dur > 0 ? sc.dur : 5;
-    sc.objects = sc.objects.filter(o => isObj(o) && typeof o.id === 'string' && ['mesh', 'group', 'light', 'camera'].includes(o.kind as string));
+    sc.objects = sc.objects.filter(o => isObj(o) && typeof o.id === 'string' && ['mesh', 'group', 'light', 'camera', 'bone'].includes(o.kind as string));
     const ids = new Set(sc.objects.map(o => o.id));
     for (const o of sc.objects) {
       o.name ??= 'Objeto'; o.visible = o.visible !== false; o.locked = !!o.locked;
@@ -735,6 +774,15 @@ export function normalizeStudio(v: unknown): Studio3 | null {
         if (!o.mats.length) o.mats = [s.materials[0].id];
       }
       if (o.kind === 'light') { const d = lightObject(isObj(o.light) && typeof o.light.type === 'string' ? o.light.type as LightType : 'point').light!; o.light = isObj(o.light) ? { ...d, ...o.light, color: okProp(o.light.color, d.color.v), intensity: okProp(o.light.intensity, d.intensity.v), angle: okProp(o.light.angle, d.angle.v) } : d; }
+      if (o.kind === 'bone') {
+        const b = (isObj(o.bone) ? o.bone : {}) as Partial<Bone3>;
+        const tail = Array.isArray(b.tail) && b.tail.length === 3 && b.tail.every(isNum) ? b.tail as [number, number, number] : [0, 0.5, 0] as [number, number, number];
+        o.bone = { tail, deform: b.deform !== false };
+        if (Array.isArray(b.rest) && b.rest.length === 9 && b.rest.every(isNum)) o.bone.rest = b.rest;
+        if (isObj(b.ik)) o.bone.ik = { target: typeof b.ik.target === 'string' ? b.ik.target : null, chain: isNum(b.ik.chain) ? Math.max(1, Math.min(8, Math.round(b.ik.chain))) : 2, pole: typeof b.ik.pole === 'string' ? b.ik.pole : null, on: b.ik.on !== false };
+        if (isObj(b.look)) o.bone.look = { target: typeof b.look.target === 'string' ? b.look.target : null, on: b.look.on !== false };
+        if (typeof b.color === 'string') o.bone.color = b.color;
+      } else delete o.bone;
       if (o.kind === 'camera') o.cam = isObj(o.cam) ? { near: isNum(o.cam.near) ? o.cam.near : 0.05, far: isNum(o.cam.far) ? o.cam.far : 2000, fov: okProp(o.cam.fov, 45) } : { fov: prop(45), near: 0.05, far: 2000 };
     }
     sc.fx = { ...defaultFx(), ...(isObj(sc.fx) ? sc.fx : {}) };
@@ -760,6 +808,14 @@ export function normalizeStudio(v: unknown): Studio3 | null {
         if (o.card.trans && !isObj(o.card.trans)) delete o.card.trans;
         if (o.part !== undefined && !(isObj(o.part) && isNum(o.part.sway))) delete o.part;
         if (o.card.tuber !== undefined) { if (isObj(o.card.tuber)) o.card.tuber = { ...defaultTuber(), ...o.card.tuber }; else delete o.card.tuber; }
+      }
+      if (o.skin !== undefined) {
+        const k = o.skin as Partial<Skin3>;
+        const nv = o.mesh ? o.mesh.v.length / 3 : 0;
+        const okArr = (a: unknown, n: number) => Array.isArray(a) && a.length === n && a.every(isNum);
+        const bones = Array.isArray(k.bones) ? k.bones.filter(b => typeof b === 'string') : [];
+        if (o.kind !== 'mesh' || !bones.length || !isNum(k.n) || k.n !== nv || !okArr(k.idx, nv * 4) || !okArr(k.wt, nv * 4) || !okArr(k.bind, 16) || !Array.isArray(k.inv) || k.inv.length !== bones.length || !k.inv.every(m => okArr(m, 16))) delete o.skin;
+        else o.skin = { bones, idx: k.idx!, wt: k.wt!, bind: k.bind!, inv: k.inv!, n: k.n, ver: isNum(k.ver) ? k.ver : 0 };
       }
       if (o.style === undefined) delete o.style;
       if (o.phys === undefined) delete o.phys;

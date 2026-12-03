@@ -288,13 +288,14 @@ export class UI3D {
     if (!files.length) return;
     try {
       const r = await importModel(this.s, files); this.view.frameSelected();
-      const extra = [r.instances ? `${r.instances} instancias` : '', r.points ? `${r.points} partículas` : '', r.anims ? 'las animaciones no se importan (usa keyframes)' : ''].filter(Boolean).join(' · ');
+      const extra = [r.instances ? `${r.instances} instancias` : '', r.points ? `${r.points} partículas` : '', r.bones ? `esqueleto de ${r.bones} huesos${r.animated ? ' con su animación (en la línea de tiempo)' : ''}` : '', r.anims && !r.animated ? 'las animaciones de objetos sueltos no se importan (usa keyframes)' : ''].filter(Boolean).join(' · ');
       const tx = r.textures ? ` · ${r.textures} ${r.textures === 1 ? 'textura' : 'texturas'}` : '';
       if (r.untextured) {
         // Le faltan texturas: se ofrece elegirlas (sólo se rellenan los materiales sin imagen).
         const ids = [...new Set([this.s.obj(r.groupId), ...subtree(this.s.scene, r.groupId)].flatMap(x => x?.mats ?? []))];
         toast(`«${r.name}» importado: ${r.pieces} ${r.pieces === 1 ? 'pieza' : 'piezas'}${tx}${extra ? ` · ${extra}` : ''}. ${r.untextured} ${r.untextured === 1 ? 'material no trae' : 'materiales no traen'} textura (si el modelo venía en un .zip, impórtalo entero).`, 'info', { label: 'Añadir texturas…', run: () => void addModelTextures(this.s, ids) });
-      } else toast(`«${r.name}» importado: ${r.pieces} ${r.pieces === 1 ? 'pieza editable' : 'piezas editables'}${tx}${extra ? ` · ${extra}` : ''}. Úsalo también como forma de partículas o conviértelo en arma.`, 'ok');
+      } else if (!r.pieces) toast(`«${r.name}» importado: ${extra}. Para ponerle esta animación a tu personaje, elige su esqueleto y pulsa «Importar animación…».`, 'ok');
+      else toast(`«${r.name}» importado: ${r.pieces} ${r.pieces === 1 ? 'pieza editable' : 'piezas editables'}${tx}${extra ? ` · ${extra}` : ''}. Úsalo también como forma de partículas o conviértelo en arma.`, 'ok');
     }
     catch (e) { toast(`No se pudo importar: ${e instanceof Error ? e.message : String(e)}`, 'error'); }
   }

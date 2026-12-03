@@ -10,6 +10,7 @@ import { round, type Studio3D } from './Studio3D';
 import { canvasToUrl, TexCache } from './textures';
 import { applyCel, celKey, lineMesh, setLine } from './toon';
 import { CONE_STEPS, FxPipeline, coneLight, volumeCone } from './live/fx';
+import { aimAt, mirrorName, solveIK, weightOf } from './rig';
 import type { Fx3 } from './model';
 
 /** Lo que el modo En vivo cambia al dibujar (sin tocar el proyecto). */
@@ -46,6 +47,46 @@ interface Node3 {
   slices?: T.Mesh[]; slicesSig?: string;
   /** Lineart de caricatura (casco invertido). */
   line?: T.Mesh;
+  /** Malla con esqueleto: firma de los pesos, esqueleto de Three y sus nodos. */
+  skinSig?: string; skel?: T.Skeleton; skelBones?: T.Object3D[]; skelVer?: string;
+  /** Colores del modo «Pintar pesos» (firma: versión de los pesos y hueso). */
+  wcolKey?: string;
+}
+/** Malla deformada por huesos (pesos por vértice de la malla → atributos por esquina). */
+function skinAttrs(g: T.BufferGeometry, vertOf: Uint32Array, sk: NonNullable<Obj3['skin']>) {
+  const nb = sk.bones.length, N = vertOf.length;
+  const old = g.getAttribute('skinIndex') as T.BufferAttribute | undefined;
+  const si = old && old.count === N ? (old.array as Uint16Array) : new Uint16Array(N * 4);
+  const swa = g.getAttribute('skinWeight') as T.BufferAttribute | undefined;
+  const sw = swa && swa.count === N ? (swa.array as Float32Array) : new Float32Array(N * 4);
+  for (let i = 0; i < N; i++) {
+    const v = vertOf[i] * 4;
+    const sum = sk.wt[v] + sk.wt[v + 1] + sk.wt[v + 2] + sk.wt[v + 3];
+    // Sin pesos: sigue a la malla (hueso «fijo» al final de la lista), no se va al origen.
+    if (sum < 1e-4) { si.set([nb, 0, 0, 0], i * 4); sw.set([1, 0, 0, 0], i * 4); continue; }
+    for (let k = 0; k < 4; k++) { si[i * 4 + k] = Math.min(nb, sk.idx[v + k]); sw[i * 4 + k] = sk.wt[v + k] / sum; }
+  }
+  if (old && old.array === si) { old.needsUpdate = true; swa!.needsUpdate = true; }
+  else { g.setAttribute('skinIndex', new T.Uint16BufferAttribute(si, 4)); g.setAttribute('skinWeight', new T.Float32BufferAttribute(sw, 4)); }
+}
+/** Forma de un hueso: octaedro alargado de la cabeza a la cola. */
+function boneGeometry(tail: [number, number, number]): T.BufferGeometry {
+  const L = Math.hypot(...tail) || 0.001, y = L * 0.12, r = L * 0.09;
+  const b = [0, 0, 0], t = [0, L, 0], ring = [[r, y, 0], [0, y, r], [-r, y, 0], [0, y, -r]];
+  const pos: number[] = [];
+  for (let i = 0; i < 4; i++) { const a = ring[i], c = ring[(i + 1) % 4]; pos.push(...b, ...c, ...a, ...a, ...c, ...t); }
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.Float32BufferAttribute(pos, 3));
+  g.applyQuaternion(new T.Quaternion().setFromUnitVectors(new T.Vector3(0, 1, 0), new T.Vector3(...tail).normalize()));
+  g.computeVertexNormals();
+  return g;
+}
+/** Mapa de calor de los pesos: azul (0) → verde → amarillo → rojo (1). */
+function heat(w: number, out: number[], i: number) {
+  const k = Math.max(0, Math.min(1, w));
+  const stops = [[0.05, 0.1, 0.55], [0.1, 0.75, 0.3], [0.95, 0.9, 0.15], [0.95, 0.15, 0.1]];
+  const f = k * 3, j = Math.min(2, Math.floor(f)), u = f - j;
+  for (let c = 0; c < 3; c++) out[i + c] = stops[j][c] + (stops[j + 1][c] - stops[j][c]) * u;
 }
 
 /** Firma rápida de una malla (para no reconstruir la geometría si no cambió). */
@@ -98,7 +139,7 @@ export class View3D {
   showGrid = true; showAxes = true; showHelpers = true;
   /** Navegar con el botón izquierdo (modo principiante). */
   navigate = false;
-  private drag: null | { kind: 'rect'; x0: number; y0: number; add: boolean } | { kind: 'move'; plane: T.Plane; start: T.Vector3; base: Map<string, T.Matrix4> } | { kind: 'create'; p0: T.Vector3; p1: T.Vector3; phase: 'base' | 'height'; y0: number; h: number; y: number } | { kind: 'paint'; mat: string; texId: string; canvas: HTMLCanvasElement; last: T.Vector2 | null } | null = null;
+  private drag: null | { kind: 'rect'; x0: number; y0: number; add: boolean } | { kind: 'move'; plane: T.Plane; start: T.Vector3; base: Map<string, T.Matrix4> } | { kind: 'create'; p0: T.Vector3; p1: T.Vector3; phase: 'base' | 'height'; y0: number; h: number; y: number } | { kind: 'paint'; mat: string; texId: string; canvas: HTMLCanvasElement; last: T.Vector2 | null } | { kind: 'weights'; mesh: string; bone: string; pos: Float32Array; adj: number[][]; last: T.Vector3 | null } | null = null;
   private gizmoStart: { P0: T.Matrix4; W: Map<string, T.Matrix4>; verts?: { ids: number[]; orig: number[]; N: T.Matrix4 } } | null = null;
   private downAt: { x: number; y: number; button: number; moved: boolean } | null = null;
   /** Modo En vivo (lo pone el motor mientras se ejecuta). */
@@ -174,7 +215,7 @@ export class View3D {
     s.on('time', () => this.sync(false));
     s.on('select', () => this.sync());
     s.on('mode', () => this.sync());
-    s.on('tool', () => this.syncGizmo());
+    s.on('tool', () => { this.syncGizmo(); this.sync(); if (this.s.tool !== 'weights' && this.brushRing) this.brushRing.visible = false; });
     s.on('view', () => { this.mats.clear(); this.sync(); });
     s.on('open', on => { if (on) { this.clear(); this.sync(); this.frameAll(); } else this.clear(); });
   }
@@ -292,7 +333,7 @@ export class View3D {
     if (this.camera === this.ortho && !this.throughCamera) this.updateOrtho();
     this.tc.getHelper().visible = !this.throughCamera && this.tc.enabled && !this.live;
     const live = this.live;
-    if (live) this.applyLive(live);
+    if (live) { this.applyLive(live); if (this.rigIK.length || this.rigAim.length) this.solveRig(); }
     this.billboards(cam);
     const fx = live?.fx ?? (this.s.scene.fx?.preview && this.mode !== 'solid' && this.mode !== 'wire' ? this.s.scene.fx : null);
     // Temblor de cámara (sólo al dibujar).
@@ -367,7 +408,9 @@ export class View3D {
   private syncLine(n: Node3, o: Obj3) {
     const l = o.card ? null : this.lineFor(o);
     if (!l) { if (n.line) n.line.visible = false; return; }
-    if (!n.line) { n.line = lineMesh(n.mesh!.geometry); n.node.add(n.line); }
+    const sk = !!(n.mesh as T.SkinnedMesh).isSkinnedMesh;
+    if (n.line && !!(n.line as T.SkinnedMesh).isSkinnedMesh !== sk) { n.line.removeFromParent(); (n.line.material as T.Material).dispose(); n.line = undefined; }
+    if (!n.line) { n.line = lineMesh(n.mesh!.geometry, sk); n.node.add(n.line); if (sk && n.skel) (n.line as T.SkinnedMesh).bind(n.skel, (n.mesh as T.SkinnedMesh).bindMatrix); }
     setLine(n.line, n.mesh!.geometry, l);
     n.line.visible = n.mesh!.visible;
   }
@@ -508,6 +551,7 @@ export class View3D {
     n.outline?.geometry.dispose();
     n.camHelper?.removeFromParent(); n.camHelper?.dispose();
     n.pick?.geometry.dispose();
+    n.skel?.dispose();
   }
 
   /** Material de Three para un material del proyecto en el tiempo actual (según el modo de vista). */
@@ -638,6 +682,13 @@ export class View3D {
     this.renderer.toneMapping = sc.env.unlit ? T.NoToneMapping : T.ACESFilmicToneMapping;
     this.renderer.shadowMap.enabled = mode === 'render' && (fx?.shadows ?? 2) > 0;
     const sel = new Set(s.sel);
+    this.controls3 = new Map();
+    for (const o of sc.objects) {
+      const b = o.bone;
+      if (b?.ik?.target) this.controls3.set(b.ik.target, 'ik');
+      if (b?.ik?.pole) this.controls3.set(b.ik.pole, 'pole');
+      if (b?.look?.target) this.controls3.set(b.look.target, 'look');
+    }
     for (const o of sc.objects) {
       seen.add(o.id);
       let n = this.nodes.get(o.id);
@@ -650,7 +701,11 @@ export class View3D {
       const op = valueAt(o.opacity, t);
       if (o.kind === 'mesh' && o.mesh) {
         const sig = full || !n.sig ? meshSig(o.mesh, !!o.smooth) : n.sig;
-        if (sig !== n.sig) {
+        // Con esqueleto (salvo al editar su geometría: se edita en la pose de reposo).
+        const sk = this.skinOk(o, sc) && !(s.mode === 'edit' && s.one?.id === o.id) ? o.skin! : null;
+        const skSig = sk ? `${sk.ver}|${sk.bones.length}` : '';
+        const isSk = !!(n.mesh as T.SkinnedMesh | undefined)?.isSkinnedMesh;
+        if (sig !== n.sig || isSk !== !!sk) {
           const tr = M.triangulate(o.mesh, !!o.smooth);
           const g = new T.BufferGeometry();
           g.setAttribute('position', new T.BufferAttribute(tr.pos, 3));
@@ -658,16 +713,30 @@ export class View3D {
           g.setAttribute('uv', new T.BufferAttribute(tr.uv, 2));
           for (const gr of tr.groups) g.addGroup(gr.start, gr.count, gr.mat);
           g.computeBoundingSphere(); g.computeBoundingBox();
-          g.userData.faceOf = tr.faceOf;
-          if (n.mesh) { n.mesh.geometry.dispose(); n.mesh.geometry = g; }
-          else { n.mesh = new T.Mesh(g); n.mesh.userData.oid = o.id; n.node.add(n.mesh); }
-          n.sig = sig;
+          g.userData.faceOf = tr.faceOf; g.userData.vertOf = tr.vertOf;
+          if (sk) skinAttrs(g, tr.vertOf, sk);
+          if (n.mesh && isSk === !!sk) { n.mesh.geometry.dispose(); n.mesh.geometry = g; }
+          else {
+            // Pasa a tener esqueleto (o deja de tenerlo): otra clase de malla.
+            if (n.mesh) { n.mesh.geometry.dispose(); n.mesh.removeFromParent(); }
+            if (n.line) { n.line.removeFromParent(); (n.line.material as T.Material).dispose(); n.line = undefined; }
+            n.skel?.dispose(); n.skel = undefined; n.skelBones = undefined;
+            n.mesh = sk ? new T.SkinnedMesh(g) : new T.Mesh(g); n.mesh.userData.oid = o.id; n.node.add(n.mesh);
+            // Posada puede salirse de su caja de reposo: que no desaparezca al recortar por el encuadre.
+            if (sk) n.mesh.frustumCulled = false;
+          }
+          n.sig = sig; n.skinSig = skSig; n.wcolKey = '';
           n.outlineSig = '';
+        } else if (sk && skSig !== n.skinSig) {
+          // Sólo cambiaron los pesos (pintando): se actualizan los atributos, sin rehacer la malla.
+          skinAttrs(n.mesh!.geometry, n.mesh!.geometry.userData.vertOf as Uint32Array, sk);
+          n.skinSig = skSig;
         }
         const slots = Math.max(1, ...o.mesh.m.map(x => x + 1));
         const cel = this.celFor(o);
         const ms = Array.from({ length: slots }, (_, i) => this.material(o.mats?.[i] ?? o.mats?.[0] ?? '', op, cel));
         n.mesh!.material = ms;
+        if (sk && this.weightMode(o)) { n.mesh!.material = this.weightMat(); this.weightColors(n, o); }
         // Sombra con la silueta del dibujo (no un rectángulo).
         const cutMap = (ms.find(x => (x as T.MeshStandardMaterial).alphaTest > 0 && (x as T.MeshStandardMaterial).map) as T.MeshStandardMaterial | undefined)?.map ?? null;
         if (cutMap) { const dm = n.mesh!.customDepthMaterial as T.MeshDepthMaterial | undefined; if (!dm || dm.map !== cutMap) n.mesh!.customDepthMaterial = new T.MeshDepthMaterial({ depthPacking: T.RGBADepthPacking, map: cutMap, alphaTest: 0.5 }); }
@@ -681,7 +750,7 @@ export class View3D {
         n.mesh!.castShadow = o.castShadow !== false && mode === 'render' && !ms.every(x => x.transparent && x.opacity < 0.6);
         n.mesh!.receiveShadow = mode === 'render';
         // Contorno de selección (aristas marcadas).
-        const on = sel.has(o.id) && s.mode === 'object' && !this.live;
+        const on = sel.has(o.id) && s.mode === 'object' && !this.live && !sk;
         if (on && n.outlineSig !== n.sig) {
           n.outline?.geometry.dispose(); n.outline?.removeFromParent();
           n.outline = new T.LineSegments(new T.EdgesGeometry(n.mesh!.geometry, 25), new T.LineBasicMaterial({ color: ORANGE, depthTest: false, transparent: true, opacity: 0.9 }));
@@ -700,9 +769,14 @@ export class View3D {
         n.arrow.visible = o.visible;
       } else if (n.arrow) { n.arrow.removeFromParent(); n.arrow.dispose(); n.arrow = undefined; }
       if (o.kind === 'camera' && o.cam) this.syncCam(n, o, t, sel.has(o.id), sc);
+      if (o.kind === 'bone' && o.bone) this.syncBone(n, o, sel.has(o.id), sc);
+      else if (o.kind === 'group') this.syncControl(n, o, sel.has(o.id), sc);
     }
     for (const [id, n] of this.nodes) if (!seen.has(id) && !(this.live && id.includes('~'))) { if (id.includes('~')) n.node.removeFromParent(); else this.disposeNode(n); this.nodes.delete(id); }
     this.root.updateMatrixWorld(true);
+    this.bindSkeletons(sc);
+    this.buildRig(sc);
+    this.solveRig();
     for (const o of sc.objects) { const n = this.nodes.get(o.id); if (n?.arrow) n.arrow.position.setFromMatrixPosition(n.node.matrixWorld).setY(new T.Vector3().setFromMatrixPosition(n.node.matrixWorld).y + 0.05); }
     if (!full) { this.request(); return; }
     for (const n of this.nodes.values()) n.camHelper?.update();
@@ -713,6 +787,122 @@ export class View3D {
     this.request();
   }
 
+  /** Objetivos de IK, polos y «apuntar a» (se dibujan y se eligen como los huesos). */
+  private controls3 = new Map<string, 'ik' | 'pole' | 'look'>();
+  /** Ver los huesos y sus controles. */
+  showBones = true;
+  /** ¿Es un hueso o un control del rig? (se eligen ellos mismos, no su grupo). */
+  isRigPick(o: Obj3) { return o.kind === 'bone' || this.controls3.has(o.id); }
+  private skinOk(o: Obj3, sc: Scene3): boolean {
+    const k = o.skin;
+    if (!k || !o.mesh || k.n !== o.mesh.v.length / 3) return false;
+    return k.bones.every(id => objOf(sc, id)?.kind === 'bone');
+  }
+  /** Une cada malla con esqueleto a los nodos de sus huesos (sólo si cambiaron). */
+  private bindSkeletons(sc: Scene3) {
+    for (const o of sc.objects) {
+      const n = this.nodes.get(o.id), m = n?.mesh as T.SkinnedMesh | undefined;
+      if (!n || !m?.isSkinnedMesh || !o.skin) continue;
+      const k = o.skin;
+      const bones = [...k.bones.map(id => this.nodes.get(id)?.node), n.node];
+      if (bones.some(b => !b)) continue;
+      const same = n.skel && n.skelBones && n.skelBones.length === bones.length && bones.every((b, i) => b === n.skelBones![i]) && n.skelVer === `${k.ver}|${k.inv.length}`;
+      if (!same) {
+        const inv = [...k.inv.map(a => new T.Matrix4().fromArray(a)), new T.Matrix4().fromArray(k.bind).invert()];
+        n.skel?.dispose();
+        n.skel = new T.Skeleton(bones as unknown as T.Bone[], inv);
+        n.skelVer = `${k.ver}|${k.inv.length}`;
+        n.skelBones = bones as T.Object3D[];
+        m.bind(n.skel, new T.Matrix4().fromArray(k.bind));
+      }
+      const ln = n.line as T.SkinnedMesh | undefined;
+      if (ln?.isSkinnedMesh && ln.skeleton !== n.skel) ln.bind(n.skel!, m.bindMatrix);
+    }
+  }
+  private rigIK: { chain: T.Object3D[]; tail: T.Vector3; target: T.Object3D; pole: T.Object3D | null }[] = [];
+  private rigAim: { node: T.Object3D; tail: T.Vector3; target: T.Object3D }[] = [];
+  /** Cadenas de IK y huesos que apuntan, de los padres a los hijos. */
+  private buildRig(sc: Scene3) {
+    this.rigIK = []; this.rigAim = [];
+    const depth = (o: Obj3) => { let d = 0, p = o.parent; while (p && d < 200) { d++; p = objOf(sc, p)?.parent ?? null; } return d; };
+    const bones = sc.objects.filter(o => o.bone && ((o.bone.ik?.on && o.bone.ik.target) || (o.bone.look?.on && o.bone.look.target))).sort((a, b) => depth(a) - depth(b));
+    for (const o of bones) {
+      const b = o.bone!, n = this.nodes.get(o.id);
+      if (!n || !effVisible(sc, o)) continue;
+      const tail = new T.Vector3(...b.tail);
+      if (b.ik?.on && b.ik.target) {
+        const target = this.nodes.get(b.ik.target)?.node;
+        if (!target) continue;
+        const chain: T.Object3D[] = [n.node];
+        let c: Obj3 | undefined = o;
+        for (let i = 1; i < b.ik.chain; i++) { c = c?.parent ? objOf(sc, c.parent) : undefined; if (c?.kind !== 'bone') break; const cn = this.nodes.get(c.id); if (!cn) break; chain.unshift(cn.node); }
+        this.rigIK.push({ chain, tail, target, pole: b.ik.pole ? this.nodes.get(b.ik.pole)?.node ?? null : null });
+      } else if (b.look?.on && b.look.target) {
+        const target = this.nodes.get(b.look.target)?.node;
+        if (target) this.rigAim.push({ node: n.node, tail, target });
+      }
+    }
+  }
+  private _tp = new T.Vector3(); private _pp = new T.Vector3();
+  private solveRig() {
+    for (const k of this.rigIK) {
+      this._tp.setFromMatrixPosition(k.target.matrixWorld);
+      solveIK(k.chain, k.tail, this._tp, k.pole ? this._pp.setFromMatrixPosition(k.pole.matrixWorld) : null);
+    }
+    for (const a of this.rigAim) aimAt(a.node, a.tail, this._tp.setFromMatrixPosition(a.target.matrixWorld));
+  }
+  /** Dibujo de un hueso: octaedro de la cabeza a la cola, siempre por delante de las mallas. */
+  private syncBone(n: Node3, o: Obj3, on: boolean, sc: Scene3) {
+    const b = o.bone!, key = b.tail.join(',');
+    if (!n.pick || n.pick.userData.tail !== key) {
+      if (n.pick) { n.pick.removeFromParent(); n.pick.geometry.dispose(); }
+      const g = boneGeometry(b.tail);
+      const m = new T.Mesh(g, new T.MeshBasicMaterial({ transparent: true, opacity: 0.62, depthTest: false, depthWrite: false }));
+      const edges = new T.LineSegments(new T.EdgesGeometry(g), new T.LineBasicMaterial({ color: '#191b24', depthTest: false, transparent: true, opacity: 0.85 }));
+      edges.renderOrder = 31; edges.raycast = () => undefined; edges.userData.helper = true;
+      m.add(edges);
+      m.renderOrder = 30; m.castShadow = false; m.receiveShadow = false;
+      Object.assign(m.userData, { oid: o.id, helper: true, noOcclude: true, tail: key });
+      n.node.add(m); n.pick = m;
+    }
+    const s = this.s;
+    const wb = s.tool === 'weights' && s.weightBone === o.id;
+    const col = on ? (s.one?.id === o.id ? ACTIVE : ORANGE) : wb ? '#57e389' : b.color ?? (b.ik?.on && b.ik.target ? '#f2c94c' : !b.deform ? '#9aa0b4' : '#b9c6ff');
+    (n.pick.material as T.MeshBasicMaterial).color.set(col);
+    n.pick.visible = this.showHelpers && this.showBones && !this.throughCamera && !this.live && effVisible(sc, o);
+  }
+  /** Control del rig (objetivo de IK, polo, punto al que mirar): un rombo que se elige y se mueve. */
+  private syncControl(n: Node3, o: Obj3, on: boolean, sc: Scene3) {
+    const kind = this.controls3.get(o.id);
+    if (!kind) { if (n.pick) n.pick.visible = false; return; }
+    if (!n.pick) {
+      const m = new T.Mesh(new T.OctahedronGeometry(0.07), new T.MeshBasicMaterial({ transparent: true, opacity: 0.85, depthTest: false, depthWrite: false }));
+      m.renderOrder = 32; Object.assign(m.userData, { oid: o.id, helper: true, noOcclude: true });
+      n.node.add(m); n.pick = m;
+    }
+    (n.pick.material as T.MeshBasicMaterial).color.set(on ? ORANGE : kind === 'pole' ? '#ff8a4a' : kind === 'look' ? '#6ee7ff' : '#ffd84a');
+    n.pick.visible = this.showHelpers && this.showBones && !this.throughCamera && !this.live && effVisible(sc, o);
+  }
+  /** ¿Se pintan los pesos de esta malla? */
+  private weightMode(o: Obj3) { const s = this.s; return s.tool === 'weights' && s.mode === 'object' && s.one?.id === o.id && !this.live; }
+  private wMat: T.MeshBasicMaterial | null = null;
+  private weightMat() { return (this.wMat ??= new T.MeshBasicMaterial({ vertexColors: true })); }
+  /** Colores del mapa de calor del hueso activo. */
+  private weightColors(n: Node3, o: Obj3) {
+    const k = o.skin!, g = n.mesh!.geometry, vo = g.userData.vertOf as Uint32Array | undefined;
+    const bi = this.s.weightBone ? k.bones.indexOf(this.s.weightBone) : -1;
+    const key = `${k.ver}|${bi}`;
+    if (!vo || n.wcolKey === key) return;
+    n.wcolKey = key;
+    const col = new Array<number>(vo.length * 3);
+    const per = new Map<number, number>();
+    for (let i = 0; i < vo.length; i++) {
+      let w = per.get(vo[i]);
+      if (w === undefined) { w = bi < 0 ? 0 : weightOf(k.idx, k.wt, vo[i], bi); per.set(vo[i], w); }
+      heat(w, col, i * 3);
+    }
+    g.setAttribute('color', new T.Float32BufferAttribute(col, 3));
+  }
   private pickMesh(n: Node3, geo: () => T.BufferGeometry, color: string, on: boolean) {
     if (!n.pick) { n.pick = new T.Mesh(geo(), new T.MeshBasicMaterial({ color, wireframe: false })); n.pick.userData.oid = n.node.userData.oid; n.pick.userData.helper = true; n.node.add(n.pick); }
     (n.pick.material as T.MeshBasicMaterial).color.set(on ? ORANGE : color);
@@ -901,13 +1091,19 @@ export class View3D {
   hitObject(e: { clientX: number; clientY: number }): { o: Obj3; hit: T.Intersection } | null {
     const s = this.s, sc = s.scene;
     const targets: T.Object3D[] = [];
-    for (const n of this.nodes.values()) { if (n.mesh && n.node.visible) targets.push(n.mesh); if (n.pick?.visible) targets.push(n.pick); }
+    for (const n of this.nodes.values()) {
+      if (n.mesh && n.node.visible) { targets.push(n.mesh); if ((n.mesh as T.SkinnedMesh).isSkinnedMesh) (n.mesh as T.SkinnedMesh).boundingSphere = null as never; }
+      if (n.pick?.visible) targets.push(n.pick);
+    }
+    let first: { o: Obj3; hit: T.Intersection } | null = null;
     for (const h of this.ray(e).intersectObjects(targets, false)) {
       const id = h.object.userData.oid as string, o = objOf(sc, id);
       if (!o || !effVisible(sc, o) || effLocked(sc, o)) continue;
-      return { o, hit: h };
+      // Los huesos y controles se dibujan por delante: se eligen aunque estén dentro de la malla.
+      if (h.object === this.nodes.get(id)?.pick && this.isRigPick(o)) return { o, hit: h };
+      first ??= { o, hit: h };
     }
-    return null;
+    return first;
   }
   /** Raíz elegible: si el objeto está en un grupo (no carpeta), se elige el grupo. */
   private pickRoot(o: Obj3): Obj3 {
@@ -999,11 +1195,12 @@ export class View3D {
     if (s.tool === 'block') { this.blockClick(e); return; }
     if (s.tool === 'aim') { this.aimAt(e); return; }
     if (s.tool === 'paint') { this.paintDown(e); return; }
+    if (s.tool === 'weights' && s.mode === 'object') { this.weightDown(e); return; }
     if (s.mode === 'edit') { this.drag = { kind: 'rect', x0: e.clientX, y0: e.clientY, add }; return; }
     const hit = this.hitObject(e);
     // Táctil en vacío: el dedo gira la vista (sin rectángulo); un toque sin mover quita la selección.
     if (!hit) { this.drag = e.pointerType === 'touch' ? { kind: 'rect', x0: -1e6, y0: -1e6, add } : { kind: 'rect', x0: e.clientX, y0: e.clientY, add }; return; }
-    const o = this.pickRoot(hit.o);
+    const o = this.isRigPick(hit.o) ? hit.o : this.pickRoot(hit.o);
     if (!s.sel.includes(o.id) || add) s.select([o.id], add);
     this.onPick();
     // Mover arrastrando el objeto (sobre un plano horizontal), con la herramienta Mover.
@@ -1017,7 +1214,8 @@ export class View3D {
   private move(e: PointerEvent) {
     const s = this.s, d = this.drag;
     if (this.downAt && Math.hypot(e.clientX - this.downAt.x, e.clientY - this.downAt.y) > 4) this.downAt.moved = true;
-    if (!d) { if (s.tool === 'block') this.blockHover(e); else if (s.tool === 'create') this.createHover(e); return; }
+    if (!d) { if (s.tool === 'block') this.blockHover(e); else if (s.tool === 'create') this.createHover(e); else if (s.tool === 'weights') this.weightHover(e); return; }
+    if (d.kind === 'weights') { this.weightMove(e, d); return; }
     if (d.kind === 'rect') {
       if (!this.downAt?.moved || d.x0 < -1e5) return;
       const r = this.el.getBoundingClientRect();
@@ -1055,6 +1253,101 @@ export class View3D {
       else if (!d.add) s.select([]);
     } else if (d.kind === 'move') { if (da?.moved) s.commit('Mover'); }
     else if (d.kind === 'paint') this.paintUp(d);
+    else if (d.kind === 'weights') s.commit('Pintar pesos');
+  }
+
+  // ---------------------------------------------------------------- pintar pesos
+
+  private brushRing: T.Mesh | null = null;
+  /** Punto de la malla con esqueleto (deformada) bajo el puntero. */
+  private weightHit(e: { clientX: number; clientY: number }, id: string): T.Intersection | null {
+    const n = this.nodes.get(id);
+    if (!n?.mesh) return null;
+    if ((n.mesh as T.SkinnedMesh).isSkinnedMesh) (n.mesh as T.SkinnedMesh).boundingSphere = null as never;
+    return this.ray(e).intersectObject(n.mesh, false)[0] ?? null;
+  }
+  private showBrush(h: T.Intersection | null) {
+    if (!this.brushRing) {
+      this.brushRing = new T.Mesh(new T.RingGeometry(0.92, 1, 48), new T.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.85, depthTest: false, side: T.DoubleSide }));
+      this.brushRing.renderOrder = 40; this.brushRing.raycast = () => undefined; this.brushRing.userData.helper = true;
+      this.overlay.add(this.brushRing);
+    }
+    const r = this.brushRing;
+    r.visible = !!h;
+    if (!h) { this.request(); return; }
+    r.position.copy(h.point);
+    r.quaternion.copy(this.viewCam().quaternion);
+    r.scale.setScalar(this.s.wBrush.radius);
+    this.request();
+  }
+  private weightHover(e: PointerEvent) { const o = this.s.one; this.showBrush(o?.skin ? this.weightHit(e, o.id) : null); }
+  private weightDown(e: PointerEvent) {
+    const s = this.s;
+    const hit = this.hitObject(e);
+    // Clic en un hueso: pasa a ser el hueso que se pinta.
+    if (hit && hit.o.kind === 'bone' && this.nodes.get(hit.o.id)?.pick === hit.hit.object) { s.setWeightBone(hit.o.id); return; }
+    const o = s.one;
+    if (!o?.skin || !this.skinOk(o, s.scene)) {
+      if (hit?.o.skin) { s.select([hit.o.id]); if (!s.weightBone || !hit.o.skin.bones.includes(s.weightBone)) s.setWeightBone(hit.o.skin.bones[0] ?? null); }
+      else toast('Elige una malla enlazada a un esqueleto (Objeto → Esqueleto → Enlazar).');
+      return;
+    }
+    if (!s.weightBone) { toast('Elige el hueso que vas a pintar (clic en un hueso o en la lista).'); return; }
+    const n = this.nodes.get(o.id), m = n?.mesh as T.SkinnedMesh | undefined;
+    const vo = m?.geometry.userData.vertOf as Uint32Array | undefined;
+    if (!m || !vo) return;
+    const h = this.weightHit(e, o.id);
+    if (!h) return;
+    // Posiciones deformadas (como se ven) de cada vértice de la malla y sus vecinos (para suavizar).
+    const nv = o.mesh!.v.length / 3, pos = new Float32Array(nv * 3), done = new Uint8Array(nv), p = new T.Vector3();
+    m.updateMatrixWorld(true);
+    m.skeleton?.update();
+    for (let i = 0; i < vo.length; i++) {
+      const v = vo[i];
+      if (done[v]) continue;
+      done[v] = 1;
+      m.getVertexPosition(i, p).applyMatrix4(m.matrixWorld);
+      pos[v * 3] = p.x; pos[v * 3 + 1] = p.y; pos[v * 3 + 2] = p.z;
+    }
+    const adj: number[][] = Array.from({ length: nv }, () => []);
+    for (const f of o.mesh!.f) for (let i = 0; i < f.length; i++) { const a = f[i], b = f[(i + 1) % f.length]; adj[a].push(b); adj[b].push(a); }
+    this.drag = { kind: 'weights', mesh: o.id, bone: s.weightBone, pos, adj, last: null };
+    this.weightDab(h.point, this.drag);
+  }
+  private weightMove(e: PointerEvent, d: Extract<View3D['drag'], { kind: 'weights' }>) {
+    const h = this.weightHit(e, d.mesh);
+    this.showBrush(h);
+    if (h && (!d.last || d.last.distanceTo(h.point) > this.s.wBrush.radius * 0.2)) this.weightDab(h.point, d);
+  }
+  /** Un toque del pincel: cambia el peso del hueso en los vértices dentro del radio (con caída suave). */
+  private weightDab(p: T.Vector3, d: Extract<View3D['drag'], { kind: 'weights' }>) {
+    const s = this.s, o = s.obj(d.mesh), k = o?.skin;
+    if (!o || !k) return;
+    d.last = p.clone();
+    const B = s.wBrush, r = Math.max(1e-3, B.radius), r2 = r * r;
+    const apply = (c: T.Vector3, bone: string) => {
+      const bi = k.bones.indexOf(bone), changes = new Map<number, number>();
+      const w = (v: number) => (bi < 0 ? 0 : weightOf(k.idx, k.wt, v, bi));
+      for (let v = 0; v < d.pos.length / 3; v++) {
+        const dx = d.pos[v * 3] - c.x, dy = d.pos[v * 3 + 1] - c.y, dz = d.pos[v * 3 + 2] - c.z, q = dx * dx + dy * dy + dz * dz;
+        if (q > r2) continue;
+        const f = 1 - q / r2, cur = w(v);
+        let nw = cur;
+        if (B.mode === 'add') nw = cur + B.strength * f * 0.35;
+        else if (B.mode === 'sub') nw = cur - B.strength * f * 0.35;
+        else if (B.mode === 'set') nw = cur + (B.strength - cur) * f;
+        else { const nb = d.adj[v]; if (nb.length) { let a = 0; for (const x of nb) a += w(x); nw = cur + (a / nb.length - cur) * f * Math.max(0.2, B.strength); } }
+        nw = Math.max(0, Math.min(1, nw));
+        if (Math.abs(nw - cur) > 1e-4) changes.set(v, nw);
+      }
+      if (changes.size) s.paintWeights(d.mesh, bone, changes);
+    };
+    apply(p, d.bone);
+    // Espejo en X (respecto al centro de la malla): el otro lado con el hueso gemelo (Brazo.L ↔ Brazo.R).
+    if (B.mirror) {
+      const b = s.obj(d.bone), twin = b ? s.scene.objects.find(x => x.kind === 'bone' && x.name === mirrorName(b.name)) : undefined;
+      if (twin) { const cx = new T.Vector3().setFromMatrixPosition(this.nodes.get(d.mesh)!.node.matrixWorld).x; apply(new T.Vector3(2 * cx - p.x, p.y, p.z), twin.id); }
+    }
   }
   private dbl(e: MouseEvent) {
     const s = this.s;

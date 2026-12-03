@@ -15,6 +15,7 @@ import { canvasToUrl, fileToDataUrl } from '../textures';
 import type { View3D } from '../View3D';
 import { I3 } from './icons3';
 import { weaponSection } from './WeaponPanel';
+import { rigSection } from './RigPanel';
 import { REAL_MODELS, type RealModel } from '../realGuns';
 import { STYLE_PRESETS, livePanel, physicsSection } from './LivePanel';
 
@@ -180,6 +181,9 @@ export class AddPanel {
           (() => { const i = h('input', { type: 'number', class: 'mo-num', value: String(s.block.size), min: '0.05', step: '0.25', 'aria-label': 'Tamaño del bloque' }); i.addEventListener('keydown', e => e.stopPropagation()); i.addEventListener('change', () => { const v = Number(i.value); if (v > 0) s.block.size = v; }); return i; })())),
       h('details', { class: 'mo-sec', open: true }, h('summary', null, 'Luces y cámaras'),
         grid([...lights.map(([t, l, ic]) => [ic, l, () => s.addLight(t), `Añadir luz: ${l}`] as [string, string, () => void, string]), [I3.cam3, 'Cámara', () => s.addCamera(), 'Añadir una cámara (para renderizar y animar el encuadre)']])),
+      h('details', { class: 'mo-sec', open: true }, h('summary', null, 'Esqueletos (rig)'),
+        h('p', { class: 'ctl-help' }, 'Huesos para animar personajes: elige la malla del personaje y añade un esqueleto ajustado a ella; luego enlázala (pesos automáticos) en «Objeto», gira los huesos para posar y guarda keyframes. Con IK mueves manos y pies y el brazo o la pierna se doblan solos.'),
+        grid([[I3.bone, 'Hueso', () => { s.addBone(); this.ui.picked(); }, 'Un hueso (si hay un hueso elegido, sale de su punta)'], ['🧍', 'Humano', () => { s.addRig('human'); this.ui.picked(); }, 'Esqueleto humano (19 huesos), ajustado a la malla elegida'], ['🐕', 'Cuadrúpedo', () => { s.addRig('quad'); this.ui.picked(); }, 'Esqueleto de cuadrúpedo con cola, ajustado a la malla elegida (cabeza hacia +Z)'], ['〰️', 'Cadena', () => { s.addRig('chain'); this.ui.picked(); }, 'Cadena de huesos (cola, tentáculo, cuerda, pelo) a lo largo de la malla elegida']])),
       h('details', { class: 'mo-sec', open: true }, h('summary', null, 'Dibujos en 3D'),
         h('p', { class: 'ctl-help' }, 'Tus dibujos como carteles dentro de la escena: reciben las luces, las sombras y los efectos, y proyectan la sombra de su silueta.'),
         h('div', { class: 'mo-btnrow' }, h('button', { type: 'button', class: 'btn sm', on: { click: () => this.ui.card('drawing') } }, 'Dibujo de YOSADRAW…'), h('button', { type: 'button', class: 'btn sm', on: { click: () => this.ui.card('image') } }, 'Imagen como cartel…'))),
@@ -240,7 +244,7 @@ export class Hierarchy {
     if (!s.active) return;
     const sc = s.scene, q = this.filter.value.trim().toLowerCase();
     const rows: HTMLElement[] = [];
-    const icon = (o: Obj3) => (o.kind === 'light' ? I3.light : o.kind === 'camera' ? I3.cam3 : o.kind === 'group' ? (o.folder ? I3.folder3 : I3.layers3) : o.gen ? GEN_ICON[o.gen.type] : o.prim ? PRIM_ICON[o.prim.type] : I3.cube);
+    const icon = (o: Obj3) => (o.kind === 'bone' ? I3.bone : o.kind === 'light' ? I3.light : o.kind === 'camera' ? I3.cam3 : o.kind === 'group' ? (o.folder ? I3.folder3 : I3.layers3) : o.gen ? GEN_ICON[o.gen.type] : o.prim ? PRIM_ICON[o.prim.type] : I3.cube);
     const walk = (parent: string | null, depth: number) => {
       for (const o of sc.objects.filter(x => x.parent === parent)) {
         const kids = sc.objects.some(x => x.parent === o.id);
@@ -360,6 +364,7 @@ export class Inspector3 extends Rows {
     s.on('select', () => this.render());
     s.on('open', () => this.render());
     s.on('mode', () => this.render());
+    s.on('tool', () => { if (this.tab === 'obj') this.render(); });
     s.on('change', l => { if (l) this.render(); else this.sync(); });
     s.on('time', () => { if (!s.playing) this.sync(); });
   }
@@ -424,7 +429,10 @@ export class Inspector3 extends Rows {
     if (o.card) this.sec('Dibujo en 3D', this.check('Mira siempre a la cámara (cartel)', o.card.billboard, v => s.edit('Cartel', (_st, sc) => { const x = objOf(sc, o.id); if (x?.card) x.card.billboard = v; })), h('p', { class: 'ctl-help' }, 'Recibe las luces, las sombras y los efectos de la escena, y proyecta la sombra de su silueta. Activa «Física» para que caiga, choque o se pueda agarrar.'));
     if (o.cam) this.camPanel(o);
     if (o.kind === 'group' || o.kind === 'mesh') this.modelTextures(o);
-    if (o.kind === 'group' || o.kind === 'mesh') weaponSection(this, s, o);
+    // Un esqueleto (grupo con huesos) o una malla con piel no es un arma.
+    const isRig = o.kind === 'group' && s.scene.objects.some(x => x.parent === o.id && x.kind === 'bone');
+    if ((o.kind === 'group' || o.kind === 'mesh') && !isRig && !o.skin) weaponSection(this, s, o);
+    if (o.kind === 'bone' || o.kind === 'group' || o.kind === 'mesh') rigSection(this, s, o, this.view);
     if (objs.length > 1) this.alignPanel();
     this.sec('Objeto', this.btns(['Duplicar', () => s.duplicate()], ['Agrupar', () => s.group()], o.kind === 'group' ? ['Desagrupar', () => s.ungroup()] : null, ['Eliminar', () => s.remove()]));
   }

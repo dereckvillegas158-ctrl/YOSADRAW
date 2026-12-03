@@ -1,8 +1,19 @@
-## YOSADRAW 1.22.1
+## YOSADRAW 1.23.0
 
 ### Descargas
-- **Windows 64 bits:** `YOSADRAW-Setup-1.22.1-x64.exe` (instalador), `YOSADRAW-1.22.1-x64-portable.exe` o `YOSADRAW-1.22.1-win.zip` (portables, sin instalar: descomprime el zip y abre `YOSADRAW.exe`). Si SmartScreen avisa: «Más información» → «Ejecutar de todas formas».
-- **Android 7.0 o superior:** `YOSADRAW-1.22.1.apk`. Instálalo encima de la versión anterior (tus proyectos se conservan).
+- **Windows 64 bits:** `YOSADRAW-Setup-1.23.0-x64.exe` (instalador), `YOSADRAW-1.23.0-x64-portable.exe` o `YOSADRAW-1.23.0-win.zip` (portables, sin instalar: descomprime el zip y abre `YOSADRAW.exe`). Si SmartScreen avisa: «Más información» → «Ejecutar de todas formas».
+- **Android 7.0 o superior:** `YOSADRAW-1.23.0.apk`. Instálalo encima de la versión anterior (tus proyectos se conservan).
+
+### Rigging de personajes en 3D Studio: huesos, pesos, IK y animaciones
+- **Huesos de verdad.** «Añadir → Esqueletos (rig)» trae un hueso suelto y esqueletos listos: **humano** (20 huesos: cadera, columna, pecho, cuello, cabeza, hombros, brazos, antebrazos, manos, muslos, piernas y pies), **cuadrúpedo** y **cadena** (colas, tentáculos, cuerdas, pelo). Si eliges antes la malla del personaje, el esqueleto se ajusta a su tamaño (con los brazos en T si el modelo los tiene abiertos). «Hueso hijo (extruir)» alarga cualquier cadena.
+- **Enlazar la malla al esqueleto** con **pesos automáticos** (se dobla suave en codos y rodillas), **rígidos** (cada parte sigue a un solo hueso: robots, armaduras) o **vacíos** para pintarlos a mano.
+- **Pintar pesos**: herramienta nueva con mapa de calor sobre la malla, pincel con radio y fuerza, sumar, restar, suavizar y **espejo** (pinta los dos lados a la vez).
+- **Posar y animar**: los huesos se giran con el gizmo y se animan con keyframes como cualquier objeto. «Keyframe de la pose» guarda todo el cuerpo de una vez; «Copiar pose al otro lado» refleja brazo o pierna; «Pose de reposo» vuelve a la postura inicial; «Aplicar como pose de reposo» corrige el esqueleto después de enlazar.
+- **Cinemática inversa (IK)**: mueves la mano o el pie y el brazo o la pierna se doblan solos, con **polo** para elegir hacia dónde va la rodilla o el codo. Cadenas de 2, 3 o más huesos (colas). También **«Apuntar a»**: la cabeza, los ojos o una torreta miran siempre a un objeto.
+- **Personajes importados con su esqueleto**: GLB, glTF, FBX y DAE de Blender o Mixamo llegan con sus huesos, sus pesos y su animación (en la línea de tiempo). También **BVH** (captura de movimiento).
+- **Importar animación a tu esqueleto**: pon un baile o un paso de Mixamo, FBX, GLB o BVH en tu personaje; los huesos se emparejan por nombre (Hips, Spine, LeftArm… o Cadera, Columna, Brazo.L…) y la cadera se escala a la altura de tu personaje.
+- **Exportar a GLB/glTF con esqueleto, pesos y animación de huesos**, para abrirlo en Blender, motores de juego o volver a importarlo.
+- Funciona con el **lineart de caricatura**, el **cel shading**, las sombras y en **modo en vivo** (también al grabar).
 
 ### Sin tirones al grabar en vivo con una cámara de la escena (3D Studio)
 - **Los sombreadores se preparan al entrar en vivo**, también los de lo que todavía no se ve: lo que queda fuera del encuadre de la cámara, el fogonazo, los casquillos y sus sombras. Antes se preparaban la primera vez que aparecían en pantalla y ese fotograma se quedaba congelado (el primer disparo llegaba a tardar más de un segundo; ahora, unos milisegundos).

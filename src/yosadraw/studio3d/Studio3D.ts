@@ -10,14 +10,15 @@ import { genDef, type GenType } from './generators';
 import { WMATS, generateModel, guessRole, roleMotion, type WMat } from './weaponGen';
 import { DEFAULT_MODEL, REAL_MODELS, type RealModel } from './realGuns';
 import * as M from './mesh';
+import { autoWeights, boneBasis, chainSpec, humanoidSpec, mirrorName, quadrupedSpec, setWeight, type BoneSpec, type V3 } from './rig';
 import {
   History3, LIQUIDS, PRIMS, defaultWeapon, type PartRole, type Weapon3, type WeaponKind, type WPart3, cameraObject, cardPhys, defaultFluid, type Fluid3, type LiquidType, PART_TYPES, defaultParticles, type Particles3, type PartType, defaultAudio, defaultTuber, type Audio3, type Part3, defaultObjStyle, type ObjStyle, defaultCtrl, defaultFx, defaultPhys, type Ctrl3, type Fx3, type Phys3, type Rule3, clone, effLocked, forEachMatProp, forEachProp3, genObject, lightObject, newMaterial, newObject, newScene, objOf, presetMaterial,
-  primHeight, primObject, rebuild, sceneOf, sid, subtree, type LightType, type Mat3, type Obj3, type PrimType, type Scene3, type Studio3,
+  primHeight, primObject, rebuild, sceneOf, sid, subtree, boneObject, type LightType, type Mat3, type Obj3, type PrimType, type Scene3, type Studio3,
 } from './model';
 
 export type Mode3 = 'object' | 'edit';
 export type SelMode = 'vert' | 'edge' | 'face';
-export type Tool3 = 'select' | 'move' | 'rotate' | 'scale' | 'create' | 'block' | 'paint' | 'aim';
+export type Tool3 = 'select' | 'move' | 'rotate' | 'scale' | 'create' | 'block' | 'paint' | 'aim' | 'weights';
 import type { Shading } from './prefs';
 
 export type { Prefs3, Shading } from './prefs';
@@ -66,6 +67,10 @@ export class Studio3D extends Emitter<{ change: string; select: void; time: numb
   get scene(): Scene3 { return sceneOf(this.s); }
   get time() { return this.s.time; }
   get fps() { return this.scene.fps; }
+  /** Pintar pesos: hueso activo y pincel (radio en m, fuerza 0..1, modo). */
+  weightBone: string | null = null;
+  wBrush: { radius: number; strength: number; mode: 'add' | 'sub' | 'set' | 'smooth'; mirror: boolean } = { radius: 0.15, strength: 0.5, mode: 'add', mirror: false };
+  setWeightBone(id: string | null) { this.weightBone = id; this.emit('select', undefined); }
   get selected(): Obj3[] { return this.hist ? this.sel.map(id => objOf(this.scene, id)).filter((o): o is Obj3 => !!o) : []; }
   get one(): Obj3 | null { const s = this.selected; return s.length ? s[s.length - 1] : null; }
   obj(id: string) { return objOf(this.scene, id); }
@@ -230,6 +235,7 @@ export class Studio3D extends Emitter<{ change: string; select: void; time: numb
           c.id = map.get(o.id)!;
           c.parent = o.id === r.id ? o.parent : map.get(o.parent!) ?? o.parent;
           if (o.id === r.id) { c.name = this.uniqueName(sc, o.name.replace(/ \d+$/, '')); if (offset) c.tf.px.v += 1; }
+          remapRig(c, map);
           sc.objects.push(c);
           if (o.id === r.id) out.push(c.id);
         }
@@ -250,6 +256,8 @@ export class Studio3D extends Emitter<{ change: string; select: void; time: numb
     const ids = new Set(roots.flatMap(r => subtree(this.scene, r.id).map(o => o.id)));
     this.edit(ids.size === 1 ? 'Eliminar' : `Eliminar ${ids.size} objetos`, (_s, sc) => {
       sc.objects = sc.objects.filter(o => !ids.has(o.id));
+      // Mallas enlazadas a huesos borrados: vuelven a su forma de reposo.
+      for (const o of sc.objects) { if (o.skin?.bones.some(b => ids.has(b))) delete o.skin; if (o.bone?.ik && (ids.has(o.bone.ik.target ?? '') || ids.has(o.bone.ik.pole ?? ''))) { if (ids.has(o.bone.ik.target ?? '')) o.bone.ik.target = null; if (ids.has(o.bone.ik.pole ?? '')) o.bone.ik.pole = null; } if (o.bone?.look && ids.has(o.bone.look.target ?? '')) o.bone.look.target = null; }
       if (sc.camera && ids.has(sc.camera)) sc.camera = sc.objects.find(o => o.kind === 'camera')?.id ?? null;
     });
     this.sel = [];
@@ -350,6 +358,7 @@ export class Studio3D extends Emitter<{ change: string; select: void; time: numb
         const root = !o.parent || !map.has(o.parent);
         o.id = map.get(o.id)!; o.parent = root ? null : map.get(o.parent!)!;
         if (root) { o.name = this.uniqueName(sc, o.name); out.push(o.id); }
+        remapRig(o, map);
         // Materiales de otro proyecto o escena: se traen.
         for (const m of o.mats ?? []) if (!s.materials.some(x => x.id === m)) { const src = c.mats.find(x => x.id === m); if (src) s.materials.push(clone(src)); }
         sc.objects.push(o);
@@ -1090,6 +1099,264 @@ export class Studio3D extends Emitter<{ change: string; select: void; time: numb
   setDuration(d: number) { this.edit('Duración', (_s, sc) => { sc.dur = Math.max(1 / sc.fps, d); }); }
   setFps(f: number) { this.edit('FPS', (_s, sc) => { sc.fps = Math.max(1, Math.min(120, f)); }); }
   get easeTypes(): EaseType[] { return ['linear', 'in', 'out', 'inout', 'bezier', 'hold']; }
+
+  // ---------------------------------------------------------------- rig: huesos, esqueletos y pesos
+
+  /** Valores de transformación (posición, giro en grados, escala) de una matriz local. */
+  private tfVals(L: Matrix4): Record<TfKey, number> {
+    const p = new Vector3(), q = new Quaternion(), sc = new Vector3();
+    L.decompose(p, q, sc);
+    const e = new Euler().setFromQuaternion(q);
+    return { px: round(p.x), py: round(p.y), pz: round(p.z), rx: round(e.x / D2R), ry: round(e.y / D2R), rz: round(e.z / D2R), sx: round(sc.x), sy: round(sc.y), sz: round(sc.z) };
+  }
+  /** Huesos de un esqueleto (el grupo, un hueso o una malla enlazada). */
+  rigBones(id: string): Obj3[] {
+    const o = this.obj(id);
+    if (!o) return [];
+    if (o.skin) return o.skin.bones.map(b => this.obj(b)).filter((b): b is Obj3 => !!b);
+    // Desde un hueso: todo su esqueleto (sube hasta el primer antepasado que no es hueso).
+    let root = o;
+    while (root.kind === 'bone' && root.parent) { const p = this.obj(root.parent); if (!p) break; root = p; }
+    return subtree(this.scene, root.id).filter(x => x.kind === 'bone');
+  }
+  /** Cabeza y cola de un hueso en el mundo. */
+  boneEnds(o: Obj3, t = this.time): { head: Vector3; tail: Vector3 } {
+    const W = this.worldMatrix(o, t);
+    return { head: new Vector3().setFromMatrixPosition(W), tail: new Vector3(...(o.bone?.tail ?? [0, 0.5, 0])).applyMatrix4(W) };
+  }
+  /** Hueso nuevo: hijo del hueso elegido (sale de su cola, como «extruir» en Blender) o suelto. */
+  addBone() {
+    const par = this.one?.kind === 'bone' ? this.one : null;
+    const o = boneObject(par ? par.name.replace(/( \d+)?(\.[LR])?$/, '') : 'Hueso', [0, 1, 0], 0.5);
+    if (par) {
+      const t = par.bone!.tail, L = Math.hypot(...t);
+      o.parent = par.id; o.tf.px.v = round(t[0]); o.tf.py.v = round(t[1]); o.tf.pz.v = round(t[2]);
+      o.bone!.tail = L > 1e-3 ? [...t] : [0, 0.5, 0];
+      const m = /\.([LR])$/.exec(par.name);
+      if (m) o.name += `.${m[1]}`;
+    }
+    return this.place(o, 'Añadir hueso');
+  }
+  /** Esqueleto listo: humano, cuadrúpedo o cadena, ajustado a la malla elegida (si la hay). */
+  addRig(kind: 'human' | 'quad' | 'chain', fitId: string | null = null, links = 6): Obj3 | null {
+    const fit = fitId ? this.obj(fitId) : this.one && this.one.kind !== 'bone' ? this.one : null;
+    let min: V3, max: V3;
+    if (fit) { const b = this.worldBox(fit); if (b.isEmpty()) return null; min = [b.min.x, b.min.y, b.min.z]; max = [b.max.x, b.max.y, b.max.z]; }
+    else if (kind === 'quad') { min = [-0.25, 0, -0.6]; max = [0.25, 0.9, 0.6]; }
+    else if (kind === 'chain') { min = [-0.1, 0, -0.1]; max = [0.1, 2, 0.1]; }
+    else { min = [-0.3, 0, -0.12]; max = [0.3, 1.8, 0.12]; }
+    let spec: BoneSpec[];
+    if (kind === 'human') spec = humanoidSpec(min, max);
+    else if (kind === 'quad') spec = quadrupedSpec(min, max);
+    else {
+      // Cadena a lo largo del lado más largo de la caja.
+      const d = [max[0] - min[0], max[1] - min[1], max[2] - min[2]], ax = d.indexOf(Math.max(...d));
+      const c: V3 = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+      const a: V3 = [...c], b: V3 = [...c];
+      a[ax] = min[ax]; b[ax] = max[ax];
+      spec = chainSpec(a, b, links);
+    }
+    const group = newObject('group', kind === 'human' ? 'Esqueleto humano' : kind === 'quad' ? 'Esqueleto cuadrúpedo' : 'Cadena de huesos');
+    const objs: Obj3[] = [];
+    const world = new Map<string, Matrix4>(), ids = new Map<string, string>();
+    for (const b of spec) {
+      const W = boneBasis(b.head, b.tail);
+      const len = Math.hypot(b.tail[0] - b.head[0], b.tail[1] - b.head[1], b.tail[2] - b.head[2]);
+      const o = boneObject(b.name, [0, 0, 0], round(len));
+      if (b.deform === false) o.bone!.deform = false;
+      const P = b.parent ? world.get(b.parent) : null;
+      o.parent = b.parent ? ids.get(b.parent)! : group.id;
+      const v = this.tfVals(P ? P.clone().invert().multiply(W) : W);
+      for (const k of TF_KEYS) o.tf[k].v = v[k];
+      world.set(b.name, W); ids.set(b.name, o.id);
+      objs.push(o);
+    }
+    this.edit(`Añadir ${group.name.toLowerCase()}`, (_s, sc) => { group.name = this.uniqueName(sc, group.name); sc.objects.push(group, ...objs); });
+    this.sel = [group.id];
+    if (this.mode === 'edit') this.exitEdit();
+    this.emit('select', undefined);
+    return group;
+  }
+  /**
+   * Objetivo de IK para un hueso (un objeto vacío en su cola): mover el objetivo mueve
+   * la cadena entera (pierna, brazo, cola). También un polo para doblar hacia delante.
+   */
+  addIK(boneId: string, chain = 2, pole = true): string | null {
+    const b = this.obj(boneId);
+    if (!b?.bone) return null;
+    const { head, tail } = this.boneEnds(b);
+    const tgt = newObject('group', `IK ${b.name}`, [round(tail.x), round(tail.y), round(tail.z)]);
+    tgt.castShadow = false;
+    let poleObj: Obj3 | null = null;
+    if (pole && chain >= 2) {
+      // El polo, delante de la articulación del medio (rodilla, codo).
+      let mid: Obj3 | undefined = b;
+      for (let i = 1; i < chain && mid?.parent; i++) { const p = this.obj(mid.parent); if (p?.kind === 'bone') mid = p; }
+      const knee = head.clone(), dir = new Vector3(0, 0, 1);
+      const L = tail.distanceTo(head);
+      poleObj = newObject('group', `Polo ${b.name}`, [round(knee.x + dir.x * L * 2), round(knee.y), round(knee.z + dir.z * L * 2)]);
+      poleObj.castShadow = false;
+    }
+    // Los objetivos van junto al esqueleto (no dentro de los huesos: si no, se moverían con ellos).
+    let rigRoot: Obj3 = b;
+    while (rigRoot.kind === 'bone' && rigRoot.parent) { const p = this.obj(rigRoot.parent); if (!p) break; rigRoot = p; }
+    const host = rigRoot.kind === 'bone' ? rigRoot.parent : rigRoot.id;
+    this.edit('Añadir IK', (_s, sc) => {
+      const hostW = host ? this.worldMatrix(objOf(sc, host)!) : null;
+      for (const x of [tgt, poleObj]) {
+        if (!x) continue;
+        x.name = this.uniqueName(sc, x.name);
+        if (host && hostW) { x.parent = host; const v = this.tfVals(hostW.clone().invert().multiply(new Matrix4().makeTranslation(x.tf.px.v, x.tf.py.v, x.tf.pz.v))); for (const k of TF_KEYS) x.tf[k].v = v[k]; }
+        sc.objects.push(x);
+      }
+      const y = objOf(sc, boneId)!;
+      y.bone!.ik = { target: tgt.id, chain: Math.max(1, Math.min(8, chain)), pole: poleObj?.id ?? null, on: true };
+    });
+    this.sel = [tgt.id];
+    this.emit('select', undefined);
+    return tgt.id;
+  }
+  setBone(ids: string[], fn: (b: NonNullable<Obj3['bone']>, o: Obj3) => void, label = 'Hueso', live = false) {
+    const f = (_s: Studio3, sc: Scene3) => { for (const id of ids) { const o = objOf(sc, id); if (o?.bone) fn(o.bone, o); } };
+    if (live) this.live(f); else this.edit(label, f);
+  }
+  /**
+   * Enlaza mallas a un esqueleto. `auto`: pesos por cercanía a cada hueso (se doblan
+   * suave en las articulaciones); `rigid`: cada vértice sigue sólo a su hueso más
+   * cercano (robots, armaduras); `empty`: sin pesos (para pintarlos a mano).
+   * Guarda la pose actual como pose de reposo.
+   */
+  bindSkin(meshIds: string[], rigId: string, how: 'auto' | 'rigid' | 'empty' = 'auto'): number {
+    const bones = this.rigBones(rigId);
+    if (!bones.length) { toast('El esqueleto no tiene huesos.', 'error'); return 0; }
+    const meshes = meshIds.map(id => this.obj(id)).filter((o): o is Obj3 => !!o?.mesh && o.kind === 'mesh');
+    if (!meshes.length) { toast('Elige una malla para enlazar.', 'error'); return 0; }
+    const ends = bones.map(b => { const e = this.boneEnds(b); return { head: e.head.toArray() as V3, tail: e.tail.toArray() as V3, deform: b.bone!.deform }; });
+    const inv = bones.map(b => round16(this.worldMatrix(b).invert().elements));
+    // Malla sola y esqueleto suelto: el esqueleto pasa a ser hijo de la malla (se mueve con ella, también con física).
+    let rigRoot: Obj3 = bones[0];
+    while (rigRoot.parent) { const p = this.obj(rigRoot.parent); if (!p || p.kind === 'mesh') break; rigRoot = p; }
+    const reparent = meshes.length === 1 && !rigRoot.parent && !subtree(this.scene, rigRoot.id).some(x => x.id === meshes[0].id) ? rigRoot.id : null;
+    this.edit(how === 'empty' ? 'Enlazar al esqueleto' : 'Enlazar con pesos automáticos', (_s, sc) => {
+      for (const m0 of meshes) {
+        const o = objOf(sc, m0.id)!, W = this.worldMatrix(o), v = o.mesh!.v, n = v.length / 3;
+        const wv = new Float32Array(v.length), p = new Vector3();
+        for (let i = 0; i < n; i++) { p.set(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]).applyMatrix4(W); wv[i * 3] = p.x; wv[i * 3 + 1] = p.y; wv[i * 3 + 2] = p.z; }
+        const w = how === 'empty' ? { idx: new Array<number>(n * 4).fill(0), wt: new Array<number>(n * 4).fill(0) } : autoWeights(wv, ends, how === 'rigid');
+        o.skin = { bones: bones.map(b => b.id), idx: w.idx, wt: w.wt, bind: round16(W.elements), inv, n, ver: (o.skin?.ver ?? 0) + 1 };
+      }
+      for (const b of bones) { const y = objOf(sc, b.id)!; y.bone!.rest = TF_KEYS.map(k => round(valueAt(y.tf[k], this.time))); }
+      if (reparent) {
+        const r = objOf(sc, reparent)!, Wr = this.worldMatrix(r), Wm = this.worldMatrix(objOf(sc, meshes[0].id)!);
+        r.parent = meshes[0].id;
+        const vals = this.tfVals(Wm.invert().multiply(Wr));
+        for (const k of TF_KEYS) { delete r.tf[k].k; r.tf[k].v = vals[k]; }
+      }
+    });
+    return meshes.length;
+  }
+  /** Posiciones de los vértices deformados por el esqueleto (en coordenadas de la malla). */
+  skinnedVerts(o: Obj3, t = this.time): number[] {
+    const m = o.mesh, k = o.skin;
+    if (!m || !k) return m ? [...m.v] : [];
+    const B = new Matrix4().fromArray(k.bind);
+    const mats = k.bones.map((id, i) => { const b = this.obj(id); return b ? this.worldMatrix(b, t).multiply(new Matrix4().fromArray(k.inv[i])).multiply(B) : null; });
+    const toLocal = this.worldMatrix(o, t).invert();
+    const out = new Array<number>(m.v.length), p = new Vector3(), acc = new Vector3(), q = new Vector3();
+    for (let i = 0; i < m.v.length / 3; i++) {
+      p.set(m.v[i * 3], m.v[i * 3 + 1], m.v[i * 3 + 2]);
+      let sum = 0; acc.set(0, 0, 0);
+      for (let j = 0; j < 4; j++) { const w = k.wt[i * 4 + j], M4 = mats[k.idx[i * 4 + j]]; if (w > 0 && M4) { acc.addScaledVector(q.copy(p).applyMatrix4(M4), w); sum += w; } }
+      // Sin pesos: el vértice sigue a la malla (no se va al origen).
+      if (sum < 1e-4) acc.copy(p);
+      else acc.multiplyScalar(1 / sum).applyMatrix4(toLocal);
+      out[i * 3] = round(acc.x); out[i * 3 + 1] = round(acc.y); out[i * 3 + 2] = round(acc.z);
+    }
+    return out;
+  }
+  /** Quita el esqueleto de las mallas (con `keepPose`, la malla se queda con la pose actual). */
+  unbindSkin(meshIds: string[], keepPose = false) {
+    this.edit(keepPose ? 'Aplicar pose y quitar esqueleto' : 'Quitar esqueleto', (_s, sc) => {
+      for (const id of meshIds) { const o = objOf(sc, id); if (!o?.skin || !o.mesh) continue; if (keepPose) o.mesh.v = this.skinnedVerts(o); delete o.skin; }
+    });
+  }
+  /**
+   * La pose actual pasa a ser la de reposo: las mallas se quedan con su forma posada y se
+   * vuelven a enlazar con los mismos pesos (para corregir el esqueleto tras enlazar).
+   */
+  applyRest(rigId: string) {
+    const bones = this.rigBones(rigId), ids = new Set(bones.map(b => b.id));
+    const meshes = this.scene.objects.filter(o => o.skin?.bones.some(b => ids.has(b)));
+    this.edit('Aplicar como pose de reposo', (_s, sc) => {
+      const baked = meshes.map(o => ({ id: o.id, v: this.skinnedVerts(o) }));
+      for (const { id, v } of baked) {
+        const o = objOf(sc, id)!, k = o.skin!;
+        o.mesh!.v = v;
+        k.bind = round16(this.worldMatrix(o).elements);
+        k.inv = k.bones.map(b => { const x = objOf(sc, b); return x ? round16(this.worldMatrix(x).invert().elements) : k.inv[0]; });
+        k.ver++;
+      }
+      for (const b of bones) { const y = objOf(sc, b.id)!; y.bone!.rest = TF_KEYS.map(k => round(valueAt(y.tf[k], this.time))); }
+    });
+  }
+  /** Vuelve los huesos a la pose de reposo (con keyframe si están animados o con Auto Keyframe). */
+  resetPose(ids: string[]) {
+    const bones = [...new Set(ids.flatMap(id => (this.obj(id)?.kind === 'bone' ? [this.obj(id)!] : this.rigBones(id))))];
+    this.edit('Pose de reposo', (_s, sc) => {
+      for (const b of bones) { const y = objOf(sc, b.id)!; const r = y.bone?.rest; TF_KEYS.forEach((k, i) => this.setP(y.tf[k], r ? r[i] : k.startsWith('s') ? 1 : k.startsWith('r') ? 0 : valueAt(y.tf[k], this.time))); }
+    });
+  }
+  /**
+   * Copia la pose de un lado al otro (Brazo.L → Brazo.R…): cada hueso del otro lado
+   * hace el giro reflejado respecto a su reposo.
+   */
+  mirrorPose(ids: string[]): number {
+    const sel = ids.flatMap(id => (this.obj(id)?.kind === 'bone' ? [this.obj(id)!] : this.rigBones(id).filter(b => /([._ -]L|Left|left|Izq)/.test(b.name))));
+    if (!sel.length) return 0;
+    const all = this.rigBones(sel[0].id), byName = new Map(all.map(b => [b.name, b]));
+    const S = new Matrix4().makeScale(-1, 1, 1);
+    const restLocal = (b: Obj3) => { const r = b.bone?.rest; if (!r) return this.localMatrix(b); const e = new Euler(r[3] * D2R, r[4] * D2R, r[5] * D2R); return new Matrix4().compose(new Vector3(r[0], r[1], r[2]), new Quaternion().setFromEuler(e), new Vector3(r[6], r[7], r[8])); };
+    const restWorld = (b: Obj3): Matrix4 => { const m = restLocal(b); let p = b.parent ? this.obj(b.parent) : undefined; while (p) { m.premultiply(p.kind === 'bone' ? restLocal(p) : this.localMatrix(p)); p = p.parent ? this.obj(p.parent) : undefined; } return m; };
+    const pairs = sel.map(a => [a, byName.get(mirrorName(a.name) ?? '')] as const).filter((x): x is readonly [Obj3, Obj3] => !!x[1] && x[1].id !== x[0].id);
+    // Primero los padres (setWorld usa la del padre ya cambiada).
+    const depth = (o: Obj3) => { let d = 0, p = o.parent; while (p) { d++; p = this.obj(p)?.parent ?? null; } return d; };
+    pairs.sort((a, b) => depth(a[1]) - depth(b[1]));
+    this.edit('Pose en espejo', (_s, sc) => {
+      for (const [a, b] of pairs) {
+        const Wa = this.worldMatrix(objOf(sc, a.id)!), Ra = restWorld(a), Rb = restWorld(b);
+        const W = S.clone().multiply(Wa).multiply(Ra.invert()).multiply(S).multiply(Rb);
+        this.setWorld(objOf(sc, b.id)!, W);
+      }
+    });
+    return pairs.length;
+  }
+  /** Keyframe de todos los huesos de un esqueleto en el tiempo actual. */
+  keyBones(rigId: string): number {
+    const bones = this.rigBones(rigId);
+    if (!bones.length) return 0;
+    this.edit('Keyframe de la pose', (_s, sc) => { const t = this.localTime(); for (const b of bones) { const y = objOf(sc, b.id)!; for (const k of TF_KEYS) setValue(y.tf[k], t, valueAt(y.tf[k], t), true); } });
+    return bones.length;
+  }
+  /** Pinta pesos (arrastrando: en vivo; `commit` al soltar). `changes`: vértice → peso nuevo del hueso. */
+  paintWeights(meshId: string, boneId: string, changes: Map<number, number>) {
+    this.live((_s, sc) => {
+      const o = objOf(sc, meshId), k = o?.skin;
+      if (!o || !k) return;
+      let bi = k.bones.indexOf(boneId);
+      if (bi < 0) { const b = objOf(sc, boneId); if (!b?.bone) return; k.bones.push(boneId); k.inv.push(round16(this.worldMatrix(b).invert().elements)); bi = k.bones.length - 1; }
+      for (const [v, w] of changes) setWeight(k.idx, k.wt, v, bi, w);
+      k.ver++;
+    });
+  }
 }
 
 export const round = (x: number) => Math.round(x * 10000) / 10000;
+/** Matriz redondeada (para guardar). */
+const round16 = (e: ArrayLike<number>) => Array.from(e, x => Math.round(x * 1e6) / 1e6);
+/** Al duplicar o pegar: los huesos, objetivos y pesos apuntan a las copias. */
+function remapRig(o: Obj3, map: Map<string, string>) {
+  const r = (id: string | null) => (id ? map.get(id) ?? id : id);
+  if (o.skin) o.skin.bones = o.skin.bones.map(b => map.get(b) ?? b);
+  if (o.bone?.ik) { o.bone.ik.target = r(o.bone.ik.target); o.bone.ik.pole = r(o.bone.ik.pole); }
+  if (o.bone?.look) o.bone.look.target = r(o.bone.look.target);
+}

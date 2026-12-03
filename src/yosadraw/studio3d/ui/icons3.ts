@@ -8,6 +8,7 @@ export const I3 = {
   move: svg('<path d="M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3"/>'),
   rotate: svg('<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v5h-5"/>'),
   scale: svg('<rect x="3.5" y="10.5" width="10" height="10" rx="1"/><path d="M13 11l7-7M14 4h6v6"/>'),
+  bone: svg('<path d="M7.5 16.5l9-9"/><circle cx="5.5" cy="16.2" r="2"/><circle cx="7.8" cy="18.5" r="2"/><circle cx="16.2" cy="5.5" r="2"/><circle cx="18.5" cy="7.8" r="2"/>'),
   cube: svg('<path d="M12 2.8 20.5 7.5v9L12 21.2 3.5 16.5v-9L12 2.8Z"/><path d="M3.8 7.6 12 12l8.2-4.4M12 12v9"/>'),
   sphere: svg('<circle cx="12" cy="12" r="8.5"/><ellipse cx="12" cy="12" rx="8.5" ry="3.2"/>'),
   cylinder: svg('<ellipse cx="12" cy="5.5" rx="7" ry="2.6"/><path d="M5 5.5v13c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6v-13"/>'),
